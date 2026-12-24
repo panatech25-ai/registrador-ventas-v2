@@ -2,6 +2,7 @@ const ExcelJS = require('exceljs');
 const {
     obtenerMetadataMarca,
     guardarMetadataMarca,
+    fetchAllDbProductsByBrand,
     normalizeName
 } = require('./panatechScraperService');
 
@@ -39,7 +40,10 @@ async function generarReporteVentasAvanzado(ordenes = [], marca = 'panatech', de
     const listaItemsDetalle = [];
     const listaEnvios = [];
 
-    ordenes.forEach(o => {
+    // Los pedidos cancelados figuran en el detalle, pero no suman en ningún total
+    const ordenesValidas = ordenes.filter(o => o.estado !== 'Cancelado');
+
+    ordenesValidas.forEach(o => {
         const montoTotal = parseFloat(o.total) || 0;
         const costoEnvio = parseFloat(o.costo_envio) || 0;
         const estado = o.estado || 'Iniciado';
@@ -136,7 +140,7 @@ async function generarReporteVentasAvanzado(ordenes = [], marca = 'panatech', de
         }
     });
 
-    const totalOrdenes = ordenes.length;
+    const totalOrdenes = ordenesValidas.length;
     const ticketPromedio = totalOrdenes > 0 ? (totalFacturado / totalOrdenes) : 0;
 
     // Convertir y ordenar productos por cantidad vendida descendente
@@ -514,8 +518,8 @@ async function generarReporteVentasAvanzado(ordenes = [], marca = 'panatech', de
         const totalRowIdx = ordenes.length + 2;
         const totalRow = wsOrdenes.addRow({
             numero_orden: 'TOTALES',
-            costo_envio: { formula: `SUM(J2:J${totalRowIdx - 1})` },
-            total: { formula: `SUM(L2:L${totalRowIdx - 1})` }
+            costo_envio: { formula: `SUMIF(K2:K${totalRowIdx - 1},"<>Cancelado",J2:J${totalRowIdx - 1})`, result: totalEnvios },
+            total: { formula: `SUMIF(K2:K${totalRowIdx - 1},"<>Cancelado",L2:L${totalRowIdx - 1})`, result: totalFacturado }
         });
         totalRow.font = { bold: true, size: 10 };
         totalRow.getCell('numero_orden').alignment = { horizontal: 'center' };
@@ -836,14 +840,8 @@ async function procesarImportacionStockExcel(buffer, marca, supabase) {
     }
 
     const marcaTarget = (marca || 'panatech').toLowerCase();
-    const { data: dbProducts, error: dbErr } = await supabase
-        .from('productos')
-        .select('*')
-        .eq('marca', marcaTarget);
-
-    if (dbErr) throw dbErr;
-
-    const metadata = await obtenerMetadataMarca(supabase, marcaTarget);
+    const dbProducts = await fetchAllDbProductsByBrand(supabase, marcaTarget);
+    const metadata = await obtenerMetadataMarca(supabase, marcaTarget, { fresca: true });
 
     const mapById = new Map();
     const mapBySku = new Map();

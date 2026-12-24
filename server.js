@@ -16,17 +16,6 @@ function getFechaLocalHoy() {
     }).format(new Date());
 }
 
-function getPrimerDiaMesLocal() {
-    const ahora = new Date();
-    const partes = new Intl.DateTimeFormat('es-AR', {
-        timeZone: TIMEZONE_ARG,
-        year: 'numeric', month: '2-digit'
-    }).formatToParts(ahora);
-    const year = partes.find(p => p.type === 'year').value;
-    const month = partes.find(p => p.type === 'month').value;
-    return `${year}-${month}-01`;
-}
-
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_cambiar_en_produccion';
 const JWT_EXPIRES_IN = '8h'; // La sesión dura 8 horas
 
@@ -74,17 +63,14 @@ const {
     procesarImportacionStockExcel
 } = require('./excelService');
 const { generarHTMLPresentacion } = require('./reportePresentacionService');
-const { generarHTMLReporteMayorista } = require('./reporteMayoristaService');
 const {
     sincronizarProductosMarca,
-    sincronizarProductosPanatech,
-    sincronizarProductosIncanto,
     obtenerMetadataMarca,
-    obtenerMetadataPanatech,
     guardarMetadataMarca,
-    guardarMetadataPanatech,
     fetchAllDbProductsByBrand
 } = require('./panatechScraperService');
+const { traerTodo, normalizarMarca, prefijoOrden, soloPedidosDeMarca, leerConfig, guardarConfig } = require('./dbHelpers');
+const { enviarStockPendiente } = require('./tiendanubeStock');
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
@@ -117,7 +103,7 @@ const USUARIOS_DEFAULT = [
         },
         incanto: {
             habilitado: true,
-            permisos: { nueva_orden: true, busqueda: true, stock: true, informes: true, mayorista: true }
+            permisos: { nueva_orden: true, busqueda: true, stock: true, informes: true }
         }
     },
     {
@@ -129,7 +115,7 @@ const USUARIOS_DEFAULT = [
         },
         incanto: {
             habilitado: true,
-            permisos: { nueva_orden: true, busqueda: true, stock: true, informes: true, mayorista: true }
+            permisos: { nueva_orden: true, busqueda: true, stock: true, informes: true }
         }
     },
     {
@@ -141,7 +127,7 @@ const USUARIOS_DEFAULT = [
         },
         incanto: {
             habilitado: false,
-            permisos: { nueva_orden: false, busqueda: false, stock: false, informes: false, mayorista: false }
+            permisos: { nueva_orden: false, busqueda: false, stock: false, informes: false }
         }
     },
     {
@@ -153,7 +139,7 @@ const USUARIOS_DEFAULT = [
         },
         incanto: {
             habilitado: false,
-            permisos: { nueva_orden: false, busqueda: false, stock: false, informes: false, mayorista: false }
+            permisos: { nueva_orden: false, busqueda: false, stock: false, informes: false }
         }
     },
     {
@@ -165,7 +151,7 @@ const USUARIOS_DEFAULT = [
         },
         incanto: {
             habilitado: true,
-            permisos: { nueva_orden: false, busqueda: false, stock: false, informes: false, mayorista: true }
+            permisos: { nueva_orden: false, busqueda: false, stock: false, informes: false }
         }
     }
 ];
@@ -181,80 +167,45 @@ async function obtenerUsuarios() {
         return usuariosCache;
     }
 
+    let guardados;
     try {
-        const { data, error } = await supabase
-            .from('ordenes')
-            .select('observaciones')
-            .eq('numero_orden', 'SYS_CONFIG_USUARIOS')
-            .maybeSingle();
-
-        if (error) {
-            console.error('Error al leer usuarios de Supabase:', error.message);
-        }
-
-        if (data && data.observaciones) {
-            const parsed = JSON.parse(data.observaciones);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-                // Auto-migración defensiva: asegurar que toda contraseña quede hasheada
-                let requireReSave = false;
-                for (const u of parsed) {
-                    if (u.password && !u.password.startsWith('$2a$') && !u.password.startsWith('$2b$')) {
-                        u.password = bcrypt.hashSync(u.password, 10);
-                        requireReSave = true;
-                    }
-                }
-                if (requireReSave) {
-                    guardarUsuarios(parsed).catch(err => console.error('Error auto-migrando contraseñas:', err));
-                }
-
-                usuariosCache = parsed;
-                ultimaCargaUsuarios = ahora;
-                return usuariosCache;
-            }
-        }
+        guardados = await leerConfig(supabase, 'usuarios');
     } catch (err) {
-        console.error('Error al parsear usuarios:', err);
+        console.error(err.message);
+        // Ante una falla de lectura se usa la última lista conocida, pero nunca se guarda nada encima.
+        if (usuariosCache) return usuariosCache;
+        throw err;
     }
 
-    // Si aún no existe en Supabase, inicializarlo
-    usuariosCache = USUARIOS_DEFAULT;
-    ultimaCargaUsuarios = ahora;
-    guardarUsuarios(usuariosCache).catch(() => {});
+    if (Array.isArray(guardados) && guardados.length > 0) {
+        // Auto-migración defensiva: asegurar que toda contraseña quede hasheada
+        let requireReSave = false;
+        for (const u of guardados) {
+            if (u.password && !u.password.startsWith('$2a$') && !u.password.startsWith('$2b$')) {
+                u.password = bcrypt.hashSync(u.password, 10);
+                requireReSave = true;
+            }
+        }
+        if (requireReSave) await guardarUsuarios(guardados);
+        usuariosCache = guardados;
+        ultimaCargaUsuarios = ahora;
+        return usuariosCache;
+    }
+
+    // Primera instalación: todavía no hay usuarios guardados
+    if (!await guardarUsuarios(USUARIOS_DEFAULT)) throw new Error('No se pudieron inicializar los usuarios.');
     return usuariosCache;
 }
 
 async function guardarUsuarios(listaUsuarios) {
-    usuariosCache = listaUsuarios;
-    ultimaCargaUsuarios = Date.now();
-    const jsonStr = JSON.stringify(listaUsuarios);
-
     try {
-        const { data: existente } = await supabase
-            .from('ordenes')
-            .select('id')
-            .eq('numero_orden', 'SYS_CONFIG_USUARIOS')
-            .maybeSingle();
-
-        if (existente && existente.id) {
-            await supabase
-                .from('ordenes')
-                .update({ observaciones: jsonStr })
-                .eq('id', existente.id);
-        } else {
-            await supabase
-                .from('ordenes')
-                .insert([{
-                    numero_orden: 'SYS_CONFIG_USUARIOS',
-                    vendedor: 'sistema',
-                    cliente_nombre: 'Configuración de Usuarios',
-                    total: 0,
-                    estado: 'Cancelado',
-                    observaciones: jsonStr
-                }]);
-        }
+        await guardarConfig(supabase, 'usuarios', listaUsuarios);
+        usuariosCache = listaUsuarios;
+        ultimaCargaUsuarios = Date.now();
         return true;
     } catch (err) {
-        console.error('Error al guardar usuarios en Supabase:', err);
+        console.error(err.message);
+        usuariosCache = null; // la lista en memoria pudo quedar modificada sin guardarse
         return false;
     }
 }
@@ -434,17 +385,15 @@ app.post('/api/logout', (req, res) => {
 // API Métricas de Hoy (Mini-Dashboard)
 app.get('/api/metricas/hoy', async (req, res) => {
     const { marca } = req.query;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
-    const prefijo = marcaTarget === 'incanto' ? '#INC' : '#PAN';
+    const marcaTarget = normalizarMarca(marca);
 
     // Fecha actual en hora local GMT-3 (Argentina)
     const hoyStr = getFechaLocalHoy();
 
     try {
-        const { data: ordenesHoy, error } = await supabase
+        const { data: ordenesHoy, error } = await soloPedidosDeMarca(supabase
             .from('ordenes')
-            .select('id, total, estado, modo_entrega, costo_envio, fecha')
-            .ilike('numero_orden', `${prefijo}%`)
+            .select('id, total, estado, modo_entrega, costo_envio, fecha'), marcaTarget)
             .gte('fecha', hoyStr);
 
         if (error) throw error;
@@ -456,10 +405,9 @@ app.get('/api/metricas/hoy', async (req, res) => {
         const cantOrdenes = (ordenesHoy || []).length;
 
         // Envíos pendientes (no finalizados ni cancelados)
-        const { count: enviosPendientes } = await supabase
+        const { count: enviosPendientes } = await soloPedidosDeMarca(supabase
             .from('ordenes')
-            .select('*', { count: 'exact', head: true })
-            .ilike('numero_orden', `${prefijo}%`)
+            .select('*', { count: 'exact', head: true }), marcaTarget)
             .eq('modo_entrega', 'Envio')
             .neq('estado', 'Finalizado')
             .neq('estado', 'Cancelado');
@@ -477,7 +425,7 @@ app.get('/api/metricas/hoy', async (req, res) => {
 // API Catálogo Completo de Productos (con imágenes, filtros y stock para Panatech e Incanto)
 app.get('/api/productos/catalogo', async (req, res) => {
     const { q, marca, stock_filter, sort } = req.query;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
+    const marcaTarget = normalizarMarca(marca);
 
     try {
         let items = [];
@@ -573,7 +521,7 @@ app.get('/api/productos/catalogo', async (req, res) => {
 
 // API Sincronizar catálogo desde la tienda online (Panatech o Incanto)
 app.post('/api/productos/sync-web', async (req, res) => {
-    const marcaTarget = ((req.body && req.body.marca) || req.query.marca || 'panatech').toLowerCase();
+    const marcaTarget = normalizarMarca((req.body && req.body.marca) || req.query.marca);
     try {
         const resultado = await sincronizarProductosMarca(supabase, marcaTarget);
         res.json(resultado);
@@ -585,7 +533,7 @@ app.post('/api/productos/sync-web', async (req, res) => {
 
 // Alias retrocompatible para Panatech
 app.post('/api/panatech/sync-web', async (req, res) => {
-    const marcaTarget = ((req.body && req.body.marca) || req.query.marca || 'panatech').toLowerCase();
+    const marcaTarget = normalizarMarca((req.body && req.body.marca) || req.query.marca);
     try {
         const resultado = await sincronizarProductosMarca(supabase, marcaTarget);
         res.json(resultado);
@@ -597,7 +545,7 @@ app.post('/api/panatech/sync-web', async (req, res) => {
 
 // API Info de última sincronización
 app.get('/api/panatech/sync-info', async (req, res) => {
-    const marcaTarget = (req.query.marca || 'panatech').toLowerCase();
+    const marcaTarget = normalizarMarca(req.query.marca);
     try {
         const metadata = await obtenerMetadataMarca(supabase, marcaTarget);
         res.json({ success: true, info: metadata._info || null });
@@ -608,15 +556,10 @@ app.get('/api/panatech/sync-info', async (req, res) => {
 
 // API Exportar Catálogo de Productos y Stock a Excel
 app.get('/api/productos/exportar-excel', async (req, res) => {
-    const marcaTarget = (req.query.marca || 'panatech').toLowerCase();
+    const marcaTarget = normalizarMarca(req.query.marca);
     try {
-        const { data: dbProducts, error } = await supabase
-            .from('productos')
-            .select('*')
-            .eq('marca', marcaTarget)
-            .order('nombre', { ascending: true });
-
-        if (error) throw error;
+        const dbProducts = await fetchAllDbProductsByBrand(supabase, marcaTarget);
+        dbProducts.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || '', 'es', { sensitivity: 'base' }));
 
         const metadata = await obtenerMetadataMarca(supabase, marcaTarget);
         const productosEnriquecidos = (dbProducts || []).map(p => {
@@ -649,7 +592,7 @@ app.get('/api/productos/exportar-excel', async (req, res) => {
 // API Importar Catálogo de Productos y Stock desde Excel
 app.post('/api/productos/importar-excel', async (req, res) => {
     const { marca, base64 } = req.body;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
+    const marcaTarget = normalizarMarca(marca);
     if (!base64) {
         return res.status(400).json({ success: false, error: 'No se envió el archivo Excel (base64 requerido).' });
     }
@@ -667,7 +610,7 @@ app.post('/api/productos/importar-excel', async (req, res) => {
 // API Buscar Productos (Optimizada con filtro DB y stock)
 app.get('/api/productos/buscar', async (req, res) => {
     const { q, marca } = req.query;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
+    const marcaTarget = normalizarMarca(marca);
 
     try {
         let query = supabase
@@ -724,7 +667,7 @@ app.put('/api/productos/:id/stock', async (req, res) => {
         if (imagen_url !== undefined) {
             const { data: prod } = await supabase.from('productos').select('marca').eq('id', id).single();
             if (prod && prod.marca) {
-                const metadata = await obtenerMetadataMarca(supabase, prod.marca);
+                const metadata = await obtenerMetadataMarca(supabase, prod.marca, { fresca: true });
                 if (!metadata[id]) metadata[id] = {};
                 metadata[id].imagen_url = imagen_url.trim() || '/img/no-image.svg';
                 if (variante !== undefined) metadata[id].variante = variante.trim() || 'Única';
@@ -767,28 +710,18 @@ app.post('/api/productos/unificar', async (req, res) => {
             return res.status(404).json({ success: false, error: 'Uno o ambos productos no fueron encontrados en la base de datos.' });
         }
 
-        // 2. Trasladar ventas históricas en orden_detalles del producto a eliminar al conservado
-        const { error: reasignarErr } = await supabase
-            .from('orden_detalles')
-            .update({ producto_id: prodConservar.id })
-            .eq('producto_id', prodEliminar.id);
+        // 2. Trasladar ventas, sumar stock y borrar el absorbido en una sola operación
+        const { data: nuevoStock, error: unificarErr } = await supabase.rpc('unificar_productos', {
+            p_conservar: prodConservar.id,
+            p_eliminar: prodEliminar.id,
+            p_sumar_stock: !!sumarStock
+        });
+        if (unificarErr) throw unificarErr;
 
-        if (reasignarErr) throw reasignarErr;
-
-        // 3. Opcionalmente sumar stock
-        let nuevoStock = prodConservar.stock;
-        if (sumarStock && prodEliminar.stock > 0) {
-            nuevoStock = prodConservar.stock + prodEliminar.stock;
-            await supabase
-                .from('productos')
-                .update({ stock: nuevoStock })
-                .eq('id', prodConservar.id);
-        }
-
-        // 4. Trasladar metadata si el conservado no tenía y el eliminado sí
+        // 3. Trasladar metadata si el conservado no tenía y el eliminado sí
         if (prodConservar.marca === 'panatech' || prodConservar.marca === 'incanto') {
             const marcaProd = prodConservar.marca;
-            const metadata = await obtenerMetadataMarca(supabase, marcaProd);
+            const metadata = await obtenerMetadataMarca(supabase, marcaProd, { fresca: true });
             const metaEliminado = metadata[prodEliminar.id];
             const metaConservar = metadata[prodConservar.id];
 
@@ -801,17 +734,6 @@ app.post('/api/productos/unificar', async (req, res) => {
             }
             delete metadata[prodEliminar.id];
             await guardarMetadataMarca(supabase, metadata, marcaProd);
-        }
-
-        // 5. Eliminar el producto absorbido de la tabla productos (sus órdenes ya fueron migradas)
-        const { error: deleteErr } = await supabase
-            .from('productos')
-            .delete()
-            .eq('id', prodEliminar.id);
-
-        if (deleteErr) {
-            console.warn('No se pudo borrar físicamente el producto unificado, dejándolo en stock 0:', deleteErr.message);
-            await supabase.from('productos').update({ stock: 0 }).eq('id', prodEliminar.id);
         }
 
         res.json({
@@ -877,7 +799,7 @@ app.post('/api/productos/manual', async (req, res) => {
             nombre, 
             variante: variante || 'Única', 
             precio: parseFloat(precio) || 0, 
-            stock: parseInt(stock) || 10,
+            stock: Number.isNaN(parseInt(stock)) ? 10 : Math.max(0, parseInt(stock)),
             marca: (marca || 'panatech').toLowerCase()
         }]).select().single();
 
@@ -926,15 +848,13 @@ function procesarOrdenParaRespuesta(orden, metadata = null) {
 // API Últimas Órdenes (Incluye orden_detalles y productos para acciones rápidas)
 app.get('/api/ordenes/ultimas', async (req, res) => {
     const { marca, limite } = req.query;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
-    const prefijo = marcaTarget === 'incanto' ? '#INC' : '#PAN';
+    const marcaTarget = normalizarMarca(marca);
     const limitNum = parseInt(limite) || 20;
 
     try {
-        const { data, error } = await supabase
+        const { data, error } = await soloPedidosDeMarca(supabase
             .from('ordenes')
-            .select(`*, orden_detalles(*, productos(*))`)
-            .ilike('numero_orden', `${prefijo}%`)
+            .select(`*, orden_detalles(*, productos(*))`), marcaTarget)
             .order('id', { ascending: false })
             .limit(limitNum);
 
@@ -946,53 +866,44 @@ app.get('/api/ordenes/ultimas', async (req, res) => {
     }
 });
 
+// Avisa a la tienda online los cambios de stock de un pedido. Nunca hace fallar el pedido.
+async function avisarStockWeb(ordenId, marca) {
+    try {
+        const metadata = await obtenerMetadataMarca(supabase, marca, { fresca: true });
+        return await enviarStockPendiente(supabase, marca, metadata, ordenId);
+    } catch (err) {
+        console.error('Error al avisar stock a la tienda:', err.message);
+        return { enviados: 0, pendientes: 0, revisar: 0, error: err.message };
+    }
+}
+
+function datosOrdenDesdeBody(body) {
+    const { fecha, vendedor, cliente_nombre, cliente_telefono, observaciones, modo_entrega, cadete, direccion_envio, costo_envio, horario_envio, productos, total, estado, metodo_pago, pago_envio } = body;
+    return {
+        fecha, vendedor, cliente_nombre, cliente_telefono, modo_entrega, cadete, direccion_envio, horario_envio, total, estado, metodo_pago,
+        costo_envio: costo_envio || 0,
+        observaciones: procesarObservacionesParaGuardar(observaciones, pago_envio),
+        productos: Array.isArray(productos) ? productos.map(p => ({ id: p.id, cantidad: p.cantidad, precio: p.precio })) : null
+    };
+}
+
+function marcaDeNumeroOrden(numero) {
+    return (numero || '').startsWith('#INC') ? 'incanto' : 'panatech';
+}
+
 // API Crear Orden
 app.post('/api/ordenes', async (req, res) => {
-    const { fecha, vendedor, cliente_nombre, cliente_telefono, observaciones, modo_entrega, cadete, direccion_envio, costo_envio, horario_envio, productos, total, estado, metodo_pago, marca, pago_envio } = req.body;
-
+    const marcaTarget = normalizarMarca(req.body.marca);
     try {
-        const marcaTarget = (marca || 'panatech').toLowerCase();
-        const prefijo = marcaTarget === 'incanto' ? '#INC' : '#PAN';
+        const datos = datosOrdenDesdeBody(req.body);
+        datos.fecha = datos.fecha || getFechaLocalHoy();
+        const { data, error } = await supabase.rpc('guardar_orden', { p_datos: datos, p_prefijo: prefijoOrden(marcaTarget) });
+        if (error) throw error;
 
-        const { count } = await supabase
-            .from('ordenes')
-            .select('*', { count: 'exact', head: true })
-            .ilike('numero_orden', `${prefijo}%`);
-
-        const numero_orden = `${prefijo}-${1000 + (count || 0) + 1}`;
-        const obsFinal = procesarObservacionesParaGuardar(observaciones, pago_envio);
-        const fechaOrden = fecha || getFechaLocalHoy();
-
-        const { data: orden, error: errOrden } = await supabase
-            .from('ordenes')
-            .insert([{
-                numero_orden, fecha: fechaOrden, vendedor, cliente_nombre, cliente_telefono, observaciones: obsFinal, modo_entrega, cadete, direccion_envio, costo_envio: costo_envio || 0, horario_envio, total, estado: estado || 'Iniciado', metodo_pago: metodo_pago || 'Sin especificar'
-            }])
-            .select()
-            .single();
-
-        if (errOrden) throw errOrden;
-
-        if (productos && Array.isArray(productos)) {
-            for (const item of productos) {
-                await supabase.from('orden_detalles').insert([{
-                    orden_id: orden.id,
-                    producto_id: item.id,
-                    cantidad: item.cantidad,
-                    precio_unitario: item.precio
-                }]);
-
-                if (estado === 'Finalizado') {
-                    const { data: prod } = await supabase.from('productos').select('stock').eq('id', item.id).single();
-                    if (prod) {
-                        await supabase.from('productos').update({ stock: Math.max(0, prod.stock - item.cantidad) }).eq('id', item.id);
-                    }
-                }
-            }
-        }
-
-        res.json({ success: true, numero_orden, id: orden.id, pago_envio });
+        const stockWeb = await avisarStockWeb(data.id, marcaTarget);
+        res.json({ success: true, numero_orden: data.numero_orden, id: data.id, pago_envio: req.body.pago_envio, stockWeb });
     } catch (err) {
+        console.error('Error al crear orden:', err.message);
         res.status(500).json({ error: err.message });
     }
 });
@@ -1003,11 +914,10 @@ app.get('/api/ordenes/buscar/:num', async (req, res) => {
     const num = req.params.num.trim().toUpperCase();
     const formattedNum = num.startsWith('#') ? num : `#${num}`;
     
-    const marcaTarget = (marca || 'panatech').toLowerCase();
-    const prefijoPermitido = marcaTarget === 'incanto' ? '#INC' : '#PAN';
+    const marcaTarget = normalizarMarca(marca);
 
-    if (!formattedNum.startsWith(prefijoPermitido)) {
-        return res.status(403).json({ error: `No tenés permisos para buscar o editar pedidos de ${formattedNum.startsWith('#INC') ? 'Incanto' : 'Panatech'}.` });
+    if (!formattedNum.startsWith(`#${prefijoOrden(marcaTarget)}-`) || formattedNum.startsWith('#INC-MAY-')) {
+        return res.status(403).json({ error: `Ese número no corresponde a un pedido de ${marcaTarget === 'incanto' ? 'Incanto' : 'Panatech'}.` });
     }
 
     const { data: orden, error } = await supabase
@@ -1024,15 +934,13 @@ app.get('/api/ordenes/buscar/:num', async (req, res) => {
 // API Búsqueda Avanzada de Órdenes (Filtros múltiples: texto, estado, vendedor, fecha, modo)
 app.get('/api/ordenes/avanzada', async (req, res) => {
     const { marca, q, estado, vendedor, fechaDesde, fechaHasta, modo_entrega, limite } = req.query;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
-    const prefijo = marcaTarget === 'incanto' ? '#INC' : '#PAN';
+    const marcaTarget = normalizarMarca(marca);
     const limitNum = parseInt(limite) || 50;
 
     try {
-        let query = supabase
+        let query = soloPedidosDeMarca(supabase
             .from('ordenes')
-            .select(`*, orden_detalles(*, productos(*))`)
-            .ilike('numero_orden', `${prefijo}%`);
+            .select(`*, orden_detalles(*, productos(*))`), marcaTarget);
 
         if (q && q.trim()) {
             const termino = q.trim();
@@ -1072,7 +980,8 @@ app.get('/api/ordenes/avanzada', async (req, res) => {
             .limit(limitNum);
 
         if (error) throw error;
-        res.json((data || []).map(procesarOrdenParaRespuesta));
+        const metadata = await obtenerMetadataMarca(supabase, marcaTarget);
+        res.json((data || []).map(o => procesarOrdenParaRespuesta(o, metadata)));
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1084,30 +993,12 @@ app.patch('/api/ordenes/:id/estado', async (req, res) => {
     const { estado } = req.body;
 
     try {
-        const { data: ordenAnterior } = await supabase.from('ordenes').select('estado').eq('id', id).single();
-        const estabaFinalizado = ordenAnterior ? ordenAnterior.estado === 'Finalizado' : false;
+        const { error } = await supabase.rpc('cambiar_estado_orden', { p_id: id, p_estado: estado });
+        if (error) throw error;
 
-        const { error: errUpdate } = await supabase
-            .from('ordenes')
-            .update({ estado })
-            .eq('id', id);
-
-        if (errUpdate) throw errUpdate;
-
-        // Descontar stock si pasa a Finalizado y antes no lo estaba
-        if (estado === 'Finalizado' && !estabaFinalizado) {
-            const { data: detalles } = await supabase.from('orden_detalles').select('producto_id, cantidad').eq('orden_id', id);
-            if (detalles && Array.isArray(detalles)) {
-                for (const item of detalles) {
-                    const { data: prod } = await supabase.from('productos').select('stock').eq('id', item.producto_id).single();
-                    if (prod) {
-                        await supabase.from('productos').update({ stock: Math.max(0, prod.stock - item.cantidad) }).eq('id', item.producto_id);
-                    }
-                }
-            }
-        }
-
-        res.json({ success: true, mensaje: `Estado actualizado a ${estado}` });
+        const { data: orden } = await supabase.from('ordenes').select('numero_orden').eq('id', id).single();
+        const stockWeb = orden ? await avisarStockWeb(id, marcaDeNumeroOrden(orden.numero_orden)) : null;
+        res.json({ success: true, mensaje: `Estado actualizado a ${estado}`, stockWeb });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
     }
@@ -1116,821 +1007,14 @@ app.patch('/api/ordenes/:id/estado', async (req, res) => {
 // API Actualizar Orden Completa
 app.put('/api/ordenes/:id', async (req, res) => {
     const { id } = req.params;
-    const { fecha, vendedor, cliente_nombre, cliente_telefono, observaciones, modo_entrega, cadete, direccion_envio, costo_envio, horario_envio, total, estado, metodo_pago, productos, pago_envio } = req.body;
-
     try {
-        const { data: ordenAnterior } = await supabase.from('ordenes').select('estado').eq('id', id).single();
-        const estabaFinalizado = ordenAnterior ? ordenAnterior.estado === 'Finalizado' : false;
-        const obsFinal = procesarObservacionesParaGuardar(observaciones, pago_envio);
+        const { data, error } = await supabase.rpc('guardar_orden', { p_datos: datosOrdenDesdeBody(req.body), p_id: id });
+        if (error) throw error;
 
-        const { error: errUpdate } = await supabase
-            .from('ordenes')
-            .update({ fecha, vendedor, cliente_nombre, cliente_telefono, observaciones: obsFinal, modo_entrega, cadete, direccion_envio, costo_envio, horario_envio, total, estado, metodo_pago: metodo_pago || 'Sin especificar' })
-            .eq('id', id);
-
-        if (errUpdate) throw errUpdate;
-
-        if (productos && Array.isArray(productos)) {
-            await supabase.from('orden_detalles').delete().eq('orden_id', id);
-
-            for (const item of productos) {
-                await supabase.from('orden_detalles').insert([{
-                    orden_id: id,
-                    producto_id: item.id,
-                    cantidad: item.cantidad,
-                    precio_unitario: item.precio
-                }]);
-
-                if (estado === 'Finalizado' && !estabaFinalizado) {
-                    const { data: prod } = await supabase.from('productos').select('stock').eq('id', item.id).single();
-                    if (prod) {
-                        await supabase.from('productos').update({ stock: Math.max(0, prod.stock - item.cantidad) }).eq('id', item.id);
-                    }
-                }
-            }
-        }
-
-        res.json({ success: true, mensaje: 'Orden y productos actualizados correctamente.' });
+        const stockWeb = await avisarStockWeb(id, marcaDeNumeroOrden(data.numero_orden));
+        res.json({ success: true, mensaje: 'Orden y productos actualizados correctamente.', stockWeb });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-// ==========================================
-// MÓDULO INCANTO MAYORISTA (Stock separado, Compras, Ventas, Métricas & MEP)
-// ==========================================
-
-// Cache en memoria para la cotización del Dólar MEP (10 minutos)
-let dolarMepCache = null;
-let ultimaCotizacionMep = 0;
-
-app.get('/api/dolar/mep', async (req, res) => {
-    const ahora = Date.now();
-    if (dolarMepCache && (ahora - ultimaCotizacionMep < 10 * 60 * 1000)) {
-        return res.json(dolarMepCache);
-    }
-
-    try {
-        const respuesta = await fetch('https://dolarapi.com/v1/dolares/bolsa');
-        if (!respuesta.ok) throw new Error('Error al consultar DolarAPI');
-        const data = await respuesta.json();
-        
-        const valorVenta = parseFloat(data.venta) || 1540;
-        const valorCompra = parseFloat(data.compra) || 1530;
-        
-        dolarMepCache = {
-            mep: valorVenta,
-            compra: valorCompra,
-            venta: valorVenta,
-            fechaActualizacion: data.fechaActualizacion || new Date().toISOString()
-        };
-        ultimaCotizacionMep = ahora;
-        res.json(dolarMepCache);
-    } catch (err) {
-        console.error('Error al obtener Dólar MEP:', err.message);
-        // Si falla, responder con cache previo o fallback prudente
-        const fallback = dolarMepCache || { mep: 1540, compra: 1530, venta: 1540, fallback: true };
-        res.json(fallback);
-    }
-});
-
-// Métricas de Incanto Mayorista
-// 1. Ventas del mes
-// 2. Cantidad de Splash (stock de productos con nombre que contenga 'splash')
-// 3. Valor estimado total en $ (suma de precio * stock)
-app.get('/api/mayorista/metricas', async (req, res) => {
-    try {
-        const inicioMesStr = getPrimerDiaMesLocal();
-
-        // 1. Ventas del mes: órdenes con prefijo #INC-MAY-VTA-
-        const { data: ventasMes, error: errVentas } = await supabase
-            .from('ordenes')
-            .select('total, estado, fecha')
-            .ilike('numero_orden', '#INC-MAY-VTA-%')
-            .gte('fecha', inicioMesStr);
-
-        if (errVentas) throw errVentas;
-
-        const totalVentasMes = (ventasMes || [])
-            .filter(v => v.estado !== 'Cancelado')
-            .reduce((acc, v) => acc + (parseFloat(v.total) || 0), 0);
-
-        // 2 & 3. Stock y valor estimado de productos mayorista
-        const { data: productos, error: errProds } = await supabase
-            .from('productos')
-            .select('id, nombre, stock, precio')
-            .eq('marca', 'incanto_mayorista');
-
-        if (errProds) throw errProds;
-
-        let cantidadSplash = 0;
-        let valorEstimadoTotal = 0;
-
-        (productos || []).forEach(p => {
-            const stock = parseInt(p.stock) || 0;
-            const precio = parseFloat(p.precio) || 0;
-            if (stock > 0) {
-                valorEstimadoTotal += (stock * precio);
-            }
-            if ((p.nombre || '').toLowerCase().includes('splash')) {
-                cantidadSplash += stock;
-            }
-        });
-
-        res.json({
-            ventasMes: totalVentasMes,
-            cantidadSplash,
-            valorEstimado: valorEstimadoTotal,
-            totalProductos: (productos || []).length
-        });
-    } catch (err) {
-        console.error('Error al calcular métricas mayorista:', err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Listar productos de Stock Mayorista enriquecidos con fotos de Incanto
-app.get('/api/mayorista/productos', async (req, res) => {
-    try {
-        const [{ data, error }, metadataIncanto, prodsIncanto] = await Promise.all([
-            supabase
-                .from('productos')
-                .select('*')
-                .eq('marca', 'incanto_mayorista')
-                .order('nombre', { ascending: true }),
-            obtenerMetadataMarca(supabase, 'incanto'),
-            fetchAllDbProductsByBrand(supabase, 'incanto')
-        ]);
-
-        if (error) throw error;
-
-        // Mapa de nombre normalizado -> imagen_url de Incanto para enriquecer visualmente el stock mayorista
-        const imgPorNombre = new Map();
-        for (const pi of (prodsIncanto || [])) {
-            const meta = metadataIncanto[pi.id];
-            if (meta && meta.imagen_url && meta.imagen_url !== '/img/no-image.svg') {
-                imgPorNombre.set((pi.nombre || '').toLowerCase().trim(), meta.imagen_url);
-            }
-        }
-
-        const enriquecidos = (data || []).map(p => ({
-            ...p,
-            imagen_url: imgPorNombre.get((p.nombre || '').toLowerCase().trim()) || '/img/no-image.svg'
-        }));
-
-        res.json(enriquecidos);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Catálogo base de productos de Incanto para sugerir al cargar Compras Mayoristas
-app.get('/api/mayorista/catalogo-origen', async (req, res) => {
-    try {
-        const [prodsIncanto, prodsMayorista, metadataIncanto] = await Promise.all([
-            fetchAllDbProductsByBrand(supabase, 'incanto'),
-            supabase.from('productos').select('*').eq('marca', 'incanto_mayorista'),
-            obtenerMetadataMarca(supabase, 'incanto')
-        ]);
-
-        const stockMayPorNombre = new Map();
-        for (const pm of (prodsMayorista.data || [])) {
-            stockMayPorNombre.set((pm.nombre || '').toLowerCase().trim(), pm);
-        }
-
-        const mapUnicos = new Map();
-        for (const p of (prodsIncanto || [])) {
-            const norm = (p.nombre || '').toLowerCase().trim();
-            if (!norm) continue;
-            const meta = metadataIncanto[p.id] || null;
-            const pmExist = stockMayPorNombre.get(norm);
-            const item = {
-                incanto_id: p.id,
-                mayorista_id: pmExist ? pmExist.id : null,
-                nombre: p.nombre,
-                codigo_sku: p.codigo_sku,
-                variante: p.variante || 'Mayorista',
-                precio_referencia: pmExist && pmExist.precio > 0 ? pmExist.precio : (p.precio || 0),
-                stock_mayorista: pmExist ? (parseInt(pmExist.stock) || 0) : 0,
-                imagen_url: meta && meta.imagen_url ? meta.imagen_url : '/img/no-image.svg'
-            };
-
-            if (!mapUnicos.has(norm) || (item.imagen_url !== '/img/no-image.svg' && mapUnicos.get(norm).imagen_url === '/img/no-image.svg')) {
-                mapUnicos.set(norm, item);
-            }
-        }
-
-        // También incluir cualquier producto que esté en incanto_mayorista pero no en incanto
-        for (const pm of (prodsMayorista.data || [])) {
-            const norm = (pm.nombre || '').toLowerCase().trim();
-            if (norm && !mapUnicos.has(norm)) {
-                mapUnicos.set(norm, {
-                    incanto_id: null,
-                    mayorista_id: pm.id,
-                    nombre: pm.nombre,
-                    codigo_sku: pm.codigo_sku,
-                    variante: pm.variante || 'Mayorista',
-                    precio_referencia: pm.precio || 0,
-                    stock_mayorista: parseInt(pm.stock) || 0,
-                    imagen_url: '/img/no-image.svg'
-                });
-            }
-        }
-
-        const resultado = Array.from(mapUnicos.values()).sort((a, b) =>
-            a.nombre.localeCompare(b.nombre, 'es', { sensitivity: 'base' })
-        );
-
-        res.json(resultado);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Crear o actualizar producto en stock mayorista
-app.post('/api/mayorista/productos', async (req, res) => {
-    const { id, nombre, variante, precio, stock } = req.body;
-    if (!nombre) {
-        return res.status(400).json({ error: 'El nombre del producto es requerido.' });
-    }
-
-    try {
-        if (id) {
-            const { data, error } = await supabase
-                .from('productos')
-                .update({
-                    nombre: nombre.trim(),
-                    variante: variante || 'Mayorista',
-                    precio: parseFloat(precio) || 0,
-                    stock: parseInt(stock) || 0
-                })
-                .eq('id', id)
-                .eq('marca', 'incanto_mayorista')
-                .select()
-                .single();
-
-            if (error) throw error;
-            return res.json({ success: true, producto: data });
-        } else {
-            const codigo_sku = `MAY-${Date.now().toString().slice(-6)}`;
-            const { data, error } = await supabase
-                .from('productos')
-                .insert([{
-                    codigo_sku,
-                    nombre: nombre.trim(),
-                    variante: variante || 'Mayorista',
-                    precio: parseFloat(precio) || 0,
-                    stock: parseInt(stock) || 0,
-                    marca: 'incanto_mayorista'
-                }])
-                .select()
-                .single();
-
-            if (error) throw error;
-            return res.json({ success: true, producto: data });
-        }
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Eliminar un producto directamente del Stock Mayorista
-app.delete('/api/mayorista/productos/:id', async (req, res) => {
-    const { id } = req.params;
-    try {
-        const { error } = await supabase
-            .from('productos')
-            .delete()
-            .eq('id', id)
-            .eq('marca', 'incanto_mayorista');
-        if (error) throw error;
-        res.json({ success: true });
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Helper para parsear una orden mayorista (soporta formato de 1 ítem o multi-ítems)
-function parsearOrdenMayorista(t) {
-    let detalleJson = null;
-    try {
-        detalleJson = t.observaciones ? JSON.parse(t.observaciones) : null;
-    } catch (e) {
-        detalleJson = { texto: t.observaciones };
-    }
-
-    const esVenta = (t.numero_orden || '').includes('VTA');
-    let items = [];
-
-    if (detalleJson && Array.isArray(detalleJson.items) && detalleJson.items.length > 0) {
-        items = detalleJson.items.map(it => {
-            const cant = parseInt(it.cantidad) || 1;
-            const unit = parseFloat(it.precio_unitario) || 0;
-            const sub = parseFloat(it.subtotal) || (cant * unit);
-            return {
-                producto_id: it.producto_id || null,
-                producto_nombre: it.producto_nombre || 'Producto',
-                cantidad: cant,
-                precio_unitario: unit,
-                subtotal: sub
-            };
-        });
-    } else if (detalleJson && detalleJson.producto_nombre) {
-        const cant = parseInt(detalleJson.cantidad) || 1;
-        const unit = parseFloat(detalleJson.precio_unitario) || ((parseFloat(t.total) || 0) / cant);
-        items = [{
-            producto_id: detalleJson.producto_id || null,
-            producto_nombre: detalleJson.producto_nombre,
-            cantidad: cant,
-            precio_unitario: unit,
-            subtotal: parseFloat(t.total) || (cant * unit)
-        }];
-    }
-
-    const cantidadTotal = items.reduce((acc, it) => acc + (parseInt(it.cantidad) || 0), 0) || 1;
-    const resumenProductos = items.length > 0
-        ? items.map(it => `${it.producto_nombre} (x${it.cantidad})`).join(', ')
-        : 'Producto';
-
-    return {
-        id: t.id,
-        numero: t.numero_orden,
-        tipo: esVenta ? 'venta' : 'compra',
-        fecha: t.fecha,
-        persona: t.cliente_nombre,
-        items,
-        producto: items.length === 1 ? items[0].producto_nombre : resumenProductos,
-        cantidad: cantidadTotal,
-        precio_unitario: items.length === 1 ? items[0].precio_unitario : ((parseFloat(t.total) || 0) / cantidadTotal),
-        total: parseFloat(t.total) || 0,
-        estado: t.estado,
-        vendedor: t.vendedor
-    };
-}
-
-// Helper para buscar o crear producto en Stock Mayorista (`incanto_mayorista`)
-async function obtenerOCrearProductoMayorista({ producto_id, producto_nombre, precio_unitario }) {
-    let prodTarget = null;
-    const nombreLimpio = (producto_nombre || '').trim();
-
-    if (producto_id) {
-        const { data: p } = await supabase
-            .from('productos')
-            .select('*')
-            .eq('id', producto_id)
-            .eq('marca', 'incanto_mayorista')
-            .maybeSingle();
-        prodTarget = p;
-    }
-
-    if (!prodTarget && nombreLimpio) {
-        const { data: pExist } = await supabase
-            .from('productos')
-            .select('*')
-            .eq('marca', 'incanto_mayorista')
-            .ilike('nombre', nombreLimpio)
-            .maybeSingle();
-        if (pExist) prodTarget = pExist;
-    }
-
-    if (!prodTarget) {
-        const codigo_sku = `MAY-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 90 + 10)}`;
-        const { data: pNew, error: pErr } = await supabase
-            .from('productos')
-            .insert([{
-                codigo_sku,
-                nombre: nombreLimpio || 'Producto Mayorista',
-                variante: 'Mayorista',
-                precio: parseFloat(precio_unitario) || 0,
-                stock: 0,
-                marca: 'incanto_mayorista'
-            }])
-            .select()
-            .single();
-        if (pErr) throw pErr;
-        prodTarget = pNew;
-    }
-
-    return prodTarget;
-}
-
-// Helper para revertir el impacto de stock de una transacción mayorista previa (antes de editar o eliminar)
-async function revertirStockTransaccionMayorista(transaccionParseada) {
-    const esVenta = transaccionParseada.tipo === 'venta';
-    for (const item of (transaccionParseada.items || [])) {
-        const cant = parseInt(item.cantidad) || 0;
-        if (cant <= 0) continue;
-
-        let prod = null;
-        if (item.producto_id) {
-            const { data } = await supabase
-                .from('productos')
-                .select('*')
-                .eq('id', item.producto_id)
-                .eq('marca', 'incanto_mayorista')
-                .maybeSingle();
-            prod = data;
-        }
-        if (!prod && item.producto_nombre) {
-            const { data } = await supabase
-                .from('productos')
-                .select('*')
-                .eq('marca', 'incanto_mayorista')
-                .ilike('nombre', item.producto_nombre.trim())
-                .maybeSingle();
-            prod = data;
-        }
-
-        if (prod) {
-            // Si era una venta, al revertirla devolvemos (sumamos) el stock.
-            // Si era una compra, al revertirla restamos el stock que había sumado.
-            const stockActual = parseInt(prod.stock) || 0;
-            const nuevoStock = esVenta
-                ? (stockActual + cant)
-                : Math.max(0, stockActual - cant);
-
-            await supabase
-                .from('productos')
-                .update({ stock: nuevoStock })
-                .eq('id', prod.id);
-        }
-    }
-}
-
-// Helper para aplicar el impacto de stock de una lista de ítems (en creación o edición)
-async function aplicarStockItemsMayorista(tipo, rawItems) {
-    const esVenta = tipo === 'venta';
-    const itemsProcesados = [];
-    let importeTotal = 0;
-
-    for (const it of rawItems) {
-        const cant = Math.max(1, parseInt(it.cantidad) || 1);
-        const unit = parseFloat(it.precio_unitario) || ((parseFloat(it.subtotal) || 0) / cant) || 0;
-        const sub = parseFloat(it.subtotal) || (cant * unit);
-        const nombreProd = (it.producto_nombre || '').trim();
-        if (!nombreProd) continue;
-
-        const prodTarget = await obtenerOCrearProductoMayorista({
-            producto_id: it.producto_id,
-            producto_nombre: nombreProd,
-            precio_unitario: unit
-        });
-
-        const stockActual = parseInt(prodTarget.stock) || 0;
-        const nuevoStock = esVenta
-            ? Math.max(0, stockActual - cant)
-            : (stockActual + cant);
-
-        const updateFields = { stock: nuevoStock };
-        // Si es compra y trae costo/precio unitario > 0, actualizamos el precio de referencia en stock mayorista
-        if (!esVenta && unit > 0) {
-            updateFields.precio = unit;
-        }
-
-        await supabase
-            .from('productos')
-            .update(updateFields)
-            .eq('id', prodTarget.id);
-
-        itemsProcesados.push({
-            producto_id: prodTarget.id,
-            producto_nombre: prodTarget.nombre,
-            cantidad: cant,
-            precio_unitario: unit,
-            subtotal: sub
-        });
-
-        importeTotal += sub;
-    }
-
-    return { itemsProcesados, importeTotal };
-}
-
-// Listar transacciones recientes (Ventas y Compras)
-app.get('/api/mayorista/transacciones', async (req, res) => {
-    const { tipo, limite } = req.query;
-    const limitNum = parseInt(limite) || 50;
-
-    try {
-        let query = supabase
-            .from('ordenes')
-            .select('*')
-            .ilike('numero_orden', '#INC-MAY-%')
-            .order('id', { ascending: false })
-            .limit(limitNum);
-
-        if (tipo === 'ventas') {
-            query = query.ilike('numero_orden', '#INC-MAY-VTA-%');
-        } else if (tipo === 'compras') {
-            query = query.ilike('numero_orden', '#INC-MAY-CMP-%');
-        }
-
-        const { data, error } = await query;
-        if (error) throw error;
-
-        const transacciones = (data || []).map(parsearOrdenMayorista);
-        res.json(transacciones);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Registrar Venta Mayorista (Soporta múltiples productos o 1 producto, descontando de Stock Mayorista)
-app.post('/api/mayorista/ventas', async (req, res) => {
-    const { cliente, items, producto_id, producto_nombre, cantidad, precio_unitario, importe, vendedor } = req.body;
-    const clienteLimpio = (cliente || '').trim();
-
-    let listaItems = Array.isArray(items) && items.length > 0 ? items : [];
-    if (listaItems.length === 0 && producto_nombre) {
-        const cant = parseInt(cantidad) || 1;
-        const tot = parseFloat(importe) || 0;
-        const unit = parseFloat(precio_unitario) || (tot / cant);
-        listaItems = [{
-            producto_id,
-            producto_nombre,
-            cantidad: cant,
-            precio_unitario: unit,
-            subtotal: tot || (cant * unit)
-        }];
-    }
-
-    if (!clienteLimpio || listaItems.length === 0) {
-        return res.status(400).json({ error: 'Debés indicar el Cliente y al menos un producto para la venta.' });
-    }
-
-    try {
-        const { itemsProcesados, importeTotal } = await aplicarStockItemsMayorista('venta', listaItems);
-
-        if (itemsProcesados.length === 0) {
-            return res.status(400).json({ error: 'No se encontraron productos válidos en la venta.' });
-        }
-
-        const numVenta = `#INC-MAY-VTA-${Date.now().toString().slice(-6)}`;
-        const fechaHoy = getFechaLocalHoy();
-
-        const detalleObj = {
-            tipo: 'venta_mayorista',
-            items: itemsProcesados,
-            producto_id: itemsProcesados[0].producto_id,
-            producto_nombre: itemsProcesados.map(i => `${i.producto_nombre} (x${i.cantidad})`).join(', '),
-            cantidad: itemsProcesados.reduce((acc, i) => acc + i.cantidad, 0),
-            precio_unitario: itemsProcesados.length === 1 ? itemsProcesados[0].precio_unitario : (importeTotal / itemsProcesados.reduce((acc, i) => acc + i.cantidad, 0))
-        };
-
-        const { data: orden, error: errOrden } = await supabase
-            .from('ordenes')
-            .insert([{
-                numero_orden: numVenta,
-                fecha: fechaHoy,
-                vendedor: vendedor || 'sistema',
-                cliente_nombre: clienteLimpio,
-                total: importeTotal,
-                estado: 'Finalizado',
-                modo_entrega: 'Mayorista',
-                observaciones: JSON.stringify(detalleObj)
-            }])
-            .select()
-            .single();
-
-        if (errOrden) throw errOrden;
-
-        res.json({
-            success: true,
-            numero: numVenta,
-            orden: parsearOrdenMayorista(orden)
-        });
-    } catch (err) {
-        console.error('Error al registrar venta mayorista:', err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Registrar Compra Mayorista (Soporta múltiples productos al proveedor, suma al Stock Mayorista)
-app.post('/api/mayorista/compras', async (req, res) => {
-    const { proveedor, items, producto_id, producto_nombre, cantidad, precio_unitario, importe, vendedor } = req.body;
-    const proveedorLimpio = (proveedor || '').trim();
-
-    let listaItems = Array.isArray(items) && items.length > 0 ? items : [];
-    if (listaItems.length === 0 && producto_nombre) {
-        const cant = parseInt(cantidad) || 1;
-        const tot = parseFloat(importe) || 0;
-        const unit = parseFloat(precio_unitario) || (tot / cant);
-        listaItems = [{
-            producto_id,
-            producto_nombre,
-            cantidad: cant,
-            precio_unitario: unit,
-            subtotal: tot || (cant * unit)
-        }];
-    }
-
-    if (!proveedorLimpio || listaItems.length === 0) {
-        return res.status(400).json({ error: 'Debés indicar el Proveedor y al menos un producto para la compra.' });
-    }
-
-    try {
-        const { itemsProcesados, importeTotal } = await aplicarStockItemsMayorista('compra', listaItems);
-
-        if (itemsProcesados.length === 0) {
-            return res.status(400).json({ error: 'No se encontraron productos válidos en la compra.' });
-        }
-
-        const numCompra = `#INC-MAY-CMP-${Date.now().toString().slice(-6)}`;
-        const fechaHoy = getFechaLocalHoy();
-
-        const detalleObj = {
-            tipo: 'compra_mayorista',
-            items: itemsProcesados,
-            producto_id: itemsProcesados[0].producto_id,
-            producto_nombre: itemsProcesados.map(i => `${i.producto_nombre} (x${i.cantidad})`).join(', '),
-            cantidad: itemsProcesados.reduce((acc, i) => acc + i.cantidad, 0),
-            precio_unitario: itemsProcesados.length === 1 ? itemsProcesados[0].precio_unitario : (importeTotal / itemsProcesados.reduce((acc, i) => acc + i.cantidad, 0))
-        };
-
-        const { data: orden, error: errOrden } = await supabase
-            .from('ordenes')
-            .insert([{
-                numero_orden: numCompra,
-                fecha: fechaHoy,
-                vendedor: vendedor || 'sistema',
-                cliente_nombre: proveedorLimpio,
-                total: importeTotal,
-                estado: 'Finalizado',
-                modo_entrega: 'Compra',
-                observaciones: JSON.stringify(detalleObj)
-            }])
-            .select()
-            .single();
-
-        if (errOrden) throw errOrden;
-
-        res.json({
-            success: true,
-            numero: numCompra,
-            orden: parsearOrdenMayorista(orden)
-        });
-    } catch (err) {
-        console.error('Error al registrar compra mayorista:', err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Editar una Compra o Venta Mayorista existente (revierte el impacto anterior en Stock Mayorista y aplica el nuevo)
-app.put('/api/mayorista/transacciones/:id', async (req, res) => {
-    const { id } = req.params;
-    const { persona, items, vendedor } = req.body;
-    const personaLimpia = (persona || '').trim();
-
-    if (!personaLimpia || !Array.isArray(items) || items.length === 0) {
-        return res.status(400).json({ error: 'Debés indicar el Cliente/Proveedor y al menos un producto.' });
-    }
-
-    try {
-        const { data: ordenActual, error: errFetch } = await supabase
-            .from('ordenes')
-            .select('*')
-            .eq('id', id)
-            .maybeSingle();
-
-        if (errFetch) throw errFetch;
-        if (!ordenActual) {
-            return res.status(404).json({ error: 'Transacción no encontrada.' });
-        }
-
-        const transaccionPrevia = parsearOrdenMayorista(ordenActual);
-
-        // 1. Revertir el stock anterior
-        await revertirStockTransaccionMayorista(transaccionPrevia);
-
-        // 2. Aplicar el nuevo stock
-        const { itemsProcesados, importeTotal } = await aplicarStockItemsMayorista(transaccionPrevia.tipo, items);
-
-        const detalleObj = {
-            tipo: transaccionPrevia.tipo === 'venta' ? 'venta_mayorista' : 'compra_mayorista',
-            items: itemsProcesados,
-            producto_id: itemsProcesados[0]?.producto_id || null,
-            producto_nombre: itemsProcesados.map(i => `${i.producto_nombre} (x${i.cantidad})`).join(', '),
-            cantidad: itemsProcesados.reduce((acc, i) => acc + i.cantidad, 0),
-            precio_unitario: itemsProcesados.length === 1 ? itemsProcesados[0].precio_unitario : (importeTotal / (itemsProcesados.reduce((acc, i) => acc + i.cantidad, 0) || 1))
-        };
-
-        const { data: ordenActualizada, error: errUpd } = await supabase
-            .from('ordenes')
-            .update({
-                cliente_nombre: personaLimpia,
-                total: importeTotal,
-                vendedor: vendedor || ordenActual.vendedor || 'sistema',
-                observaciones: JSON.stringify(detalleObj)
-            })
-            .eq('id', id)
-            .select()
-            .single();
-
-        if (errUpd) throw errUpd;
-
-        res.json({
-            success: true,
-            orden: parsearOrdenMayorista(ordenActualizada)
-        });
-    } catch (err) {
-        console.error('Error al editar transacción mayorista:', err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Eliminar una Compra o Venta Mayorista (revierte automáticamente el stock en Stock Mayorista)
-app.delete('/api/mayorista/transacciones/:id', async (req, res) => {
-    const { id } = req.params;
-    try {
-        const { data: ordenActual, error: errFetch } = await supabase
-            .from('ordenes')
-            .select('*')
-            .eq('id', id)
-            .maybeSingle();
-
-        if (errFetch) throw errFetch;
-        if (!ordenActual) {
-            return res.status(404).json({ error: 'Transacción no encontrada.' });
-        }
-
-        const transaccionPrevia = parsearOrdenMayorista(ordenActual);
-
-        // 1. Revertir el stock de la compra o venta
-        await revertirStockTransaccionMayorista(transaccionPrevia);
-
-        // 2. Eliminar la orden
-        const { error: errDel } = await supabase
-            .from('ordenes')
-            .delete()
-            .eq('id', id);
-
-        if (errDel) throw errDel;
-
-        res.json({
-            success: true,
-            mensaje: `${transaccionPrevia.tipo === 'venta' ? 'Venta' : 'Compra'} eliminada y stock actualizado.`
-        });
-    } catch (err) {
-        console.error('Error al eliminar transacción mayorista:', err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-// Endpoint para Informe Ejecutivo en PDF / Pantalla de Incanto Mayorista
-app.get('/reporte-mayorista', async (req, res) => {
-    const { desde, hasta, usuario } = req.query;
-
-    try {
-        // 1. Obtener transacciones mayoristas filtradas por fecha
-        let queryTrans = supabase
-            .from('ordenes')
-            .select('*')
-            .ilike('numero_orden', '#INC-MAY-%')
-            .order('id', { ascending: false });
-
-        if (desde) queryTrans = queryTrans.gte('fecha', desde);
-        if (hasta) queryTrans = queryTrans.lte('fecha', hasta);
-
-        const { data: rawTrans, error: errTrans } = await queryTrans;
-        if (errTrans) throw errTrans;
-
-        const transacciones = (rawTrans || []).map(parsearOrdenMayorista);
-
-        // 2. Obtener productos de stock mayorista
-        const { data: productos, error: errProds } = await supabase
-            .from('productos')
-            .select('*')
-            .eq('marca', 'incanto_mayorista');
-
-        if (errProds) throw errProds;
-
-        // 3. Obtener cotización MEP
-        let cotizacionMep = 1540;
-        if (dolarMepCache && dolarMepCache.venta) {
-            cotizacionMep = dolarMepCache.venta;
-        } else {
-            try {
-                const respMep = await fetch('https://dolarapi.com/v1/dolares/bolsa');
-                if (respMep.ok) {
-                    const dataMep = await respMep.json();
-                    cotizacionMep = parseFloat(dataMep.venta) || 1540;
-                }
-            } catch (e) {}
-        }
-
-        const html = generarHTMLReporteMayorista({
-            transacciones,
-            productos: productos || [],
-            cotizacionMep,
-            desde,
-            hasta,
-            usuario: usuario || 'sistema'
-        });
-
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.send(html);
-    } catch (err) {
-        res.status(500).send(`Error al generar reporte de Incanto Mayorista: ${err.message}`);
     }
 });
 
@@ -2010,8 +1094,7 @@ app.post('/api/usuarios', autenticarAdmin, async (req, res) => {
                     nueva_orden: !!(usuario.incanto?.permisos?.nueva_orden),
                     busqueda: !!(usuario.incanto?.permisos?.busqueda),
                     stock: !!(usuario.incanto?.permisos?.stock),
-                    informes: !!(usuario.incanto?.permisos?.informes),
-                    mayorista: !!(usuario.incanto?.permisos?.mayorista)
+                    informes: !!(usuario.incanto?.permisos?.informes)
                 }
             }
         };
@@ -2077,12 +1160,27 @@ async function verificarPermisoInformes(marca, usuario) {
     return false;
 }
 
+// Las fechas de la URL terminan dentro del HTML y del nombre del archivo: sólo se acepta AAAA-MM-DD
+function fechaValida(valor) {
+    return /^\d{4}-\d{2}-\d{2}$/.test(valor || '') ? valor : '';
+}
+
+function traerOrdenesPeriodo(marca, desde, hasta) {
+    return traerTodo(() => {
+        let query = soloPedidosDeMarca(supabase.from('ordenes').select(`*, orden_detalles(*, productos(*))`), marca);
+        if (desde) query = query.gte('fecha', desde);
+        if (hasta) query = query.lte('fecha', hasta);
+        return query.order('id', { ascending: true });
+    });
+}
+
 // Ruta Presentación Ejecutiva y Generador de PDF
 app.get('/reporte-presentacion', async (req, res) => {
-    const { desde, hasta, marca, usuario } = req.query;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
+    const { marca, usuario } = req.query;
+    const desde = fechaValida(req.query.desde);
+    const hasta = fechaValida(req.query.hasta);
+    const marcaTarget = normalizarMarca(marca);
     const usuarioTarget = (usuario || '').toLowerCase();
-    const prefijo = marcaTarget === 'incanto' ? '#INC' : '#PAN';
 
     const tienePermiso = await verificarPermisoInformes(marcaTarget, usuarioTarget);
     if (!tienePermiso) {
@@ -2112,17 +1210,7 @@ app.get('/reporte-presentacion', async (req, res) => {
     }
 
     try {
-        let query = supabase
-            .from('ordenes')
-            .select(`*, orden_detalles(*, productos(*))`)
-            .ilike('numero_orden', `${prefijo}%`);
-
-        if (desde) query = query.gte('fecha', desde);
-        if (hasta) query = query.lte('fecha', hasta);
-
-        const { data: ordenes, error } = await query.order('id', { ascending: true });
-
-        if (error) return res.status(500).send(`Error al consultar datos: ${error.message}`);
+        const ordenes = await traerOrdenesPeriodo(marcaTarget, desde, hasta);
 
         const html = generarHTMLPresentacion(ordenes || [], marcaTarget, desde, hasta, usuarioTarget);
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -2134,10 +1222,11 @@ app.get('/reporte-presentacion', async (req, res) => {
 
 // API Exportar EXCEL Avanzado con Dashboard, KPIs, Rankings y Análisis Profundo
 app.get('/api/ordenes/exportar', async (req, res) => {
-    const { desde, hasta, marca, usuario } = req.query;
-    const marcaTarget = (marca || 'panatech').toLowerCase();
+    const { marca, usuario } = req.query;
+    const desde = fechaValida(req.query.desde);
+    const hasta = fechaValida(req.query.hasta);
+    const marcaTarget = normalizarMarca(marca);
     const usuarioTarget = (usuario || '').toLowerCase();
-    const prefijo = marcaTarget === 'incanto' ? '#INC' : '#PAN';
 
     const tienePermiso = await verificarPermisoInformes(marcaTarget, usuarioTarget);
     if (!tienePermiso) {
@@ -2145,17 +1234,7 @@ app.get('/api/ordenes/exportar', async (req, res) => {
     }
 
     try {
-        let query = supabase
-            .from('ordenes')
-            .select(`*, orden_detalles(*, productos(*))`)
-            .ilike('numero_orden', `${prefijo}%`);
-
-        if (desde) query = query.gte('fecha', desde);
-        if (hasta) query = query.lte('fecha', hasta);
-
-        const { data: ordenes, error } = await query.order('id', { ascending: true });
-
-        if (error) return res.status(500).json({ error: error.message });
+        const ordenes = await traerOrdenesPeriodo(marcaTarget, desde, hasta);
 
         const workbook = await generarReporteVentasAvanzado(ordenes || [], marcaTarget, desde, hasta);
 

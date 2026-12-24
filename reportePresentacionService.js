@@ -9,6 +9,12 @@ function formatearMoneda(val) {
     return '$' + num.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+function escapeHtml(texto) {
+    return String(texto ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+}
+
 function formatearFecha(str) {
     if (!str) return '';
     const partes = str.split('T')[0].split('-');
@@ -71,10 +77,15 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
         const modo = o.modo_entrega ? o.modo_entrega.trim() : 'Retiro';
         const cadete = o.cadete ? o.cadete.trim() : 'Sin asignar';
 
-        if (estado !== 'Cancelado') {
-            totalFacturado += monto;
-            totalEnvios += envio;
-        }
+        // Estados: incluye los cancelados
+        if (!estadosMap.has(estado)) estadosMap.set(estado, { total: 0, count: 0 });
+        estadosMap.get(estado).total += monto;
+        estadosMap.get(estado).count += 1;
+
+        // El resto de los números no cuenta pedidos cancelados
+        if (estado === 'Cancelado') return;
+        totalFacturado += monto;
+        totalEnvios += envio;
 
         // Métodos de Pago
         if (!pagosMap.has(pago)) pagosMap.set(pago, { total: 0, count: 0 });
@@ -101,11 +112,6 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
             entregasMap['Retiro'].cantidad += 1;
         }
 
-        // Estados
-        if (!estadosMap.has(estado)) estadosMap.set(estado, { total: 0, count: 0 });
-        estadosMap.get(estado).total += monto;
-        estadosMap.get(estado).count += 1;
-
         // Productos
         (o.orden_detalles || []).forEach(d => {
             const nom = (d.productos && d.productos.nombre) ? d.productos.nombre : (d.nombre || 'Producto General');
@@ -115,9 +121,7 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
             const precio = parseFloat(d.precio_unitario) || 0;
             const sub = cant * precio;
 
-            if (estado !== 'Cancelado') {
-                totalUnidades += cant;
-            }
+            totalUnidades += cant;
 
             const key = `${nom}:::${variante}`;
             if (!productosMap.has(key)) {
@@ -411,7 +415,7 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
                     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                         ${cadetesLista.map(c => `
                             <div class="bg-slate-950/70 p-2 rounded-lg border border-slate-800 flex justify-between items-center">
-                                <span class="font-bold text-slate-300 truncate">${c.nombre}</span>
+                                <span class="font-bold text-slate-300 truncate">${escapeHtml(c.nombre)}</span>
                                 <span class="font-extrabold text-amber-400 ml-1 shrink-0">${c.envios} envíos</span>
                             </div>
                         `).join('')}
@@ -451,8 +455,8 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
                                         ${rankIcon}
                                     </span>
                                     <div class="min-w-0">
-                                        <div class="text-xs font-bold text-white truncate">${p.nombre}</div>
-                                        <div class="text-[10px] text-slate-400">${p.variante !== 'Única' ? `Variante: ${p.variante}` : 'Variante Única'}</div>
+                                        <div class="text-xs font-bold text-white truncate">${escapeHtml(p.nombre)}</div>
+                                        <div class="text-[10px] text-slate-400">${p.variante !== 'Única' ? `Variante: ${escapeHtml(p.variante)}` : 'Variante Única'}</div>
                                     </div>
                                 </div>
                                 <div class="text-right shrink-0">
@@ -494,7 +498,7 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
                     ${pagosLista.map(p => `
                         <div>
                             <div class="flex justify-between text-xs font-semibold mb-1">
-                                <span class="text-slate-200">${p.nombre} (${p.count} ops)</span>
+                                <span class="text-slate-200">${escapeHtml(p.nombre)} (${p.count} ops)</span>
                                 <span class="text-white font-bold">${formatearMoneda(p.total)} <span class="${theme.accentText} text-[10px]">(${p.pct}%)</span></span>
                             </div>
                             <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden">
@@ -520,7 +524,7 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
                         return `
                             <div class="bg-slate-900/80 p-2 rounded-lg border border-slate-800">
                                 <div class="flex justify-between items-center text-xs">
-                                    <span class="font-bold text-white">${v.nombre}</span>
+                                    <span class="font-bold text-white">${escapeHtml(v.nombre)}</span>
                                     <span class="font-black text-emerald-400">${formatearMoneda(v.total)}</span>
                                 </div>
                                 <div class="flex justify-between text-[10px] text-slate-400 mt-0.5">
@@ -575,7 +579,7 @@ function generarHTMLPresentacion(ordenes = [], marca = 'panatech', desde = '', h
     <!-- SCRIPTS DE INTERACCIÓN, FILTRADO Y DESCARGA DE PDF -->
     <script>
         const MARCA_ACTUAL = "${marca}";
-        const USUARIO_ACTUAL = "${usuario}";
+        const USUARIO_ACTUAL = ${JSON.stringify(usuario || '').replace(/</g, '\\u003c')};
 
         function toggleFiltroFechas() {
             const panel = document.getElementById('panelSelectorFechas');

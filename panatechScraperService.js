@@ -1,6 +1,6 @@
 const https = require('https');
-const fs = require('fs');
-const path = require('path');
+const { traerTodo, leerConfig, guardarConfig } = require('./dbHelpers');
+const { credencialesTiendanube, enviarStockPendiente } = require('./tiendanubeStock');
 
 // Configuración de marcas soportadas para sincronización con Tiendanube
 const BRAND_CONFIGS = {
@@ -8,24 +8,14 @@ const BRAND_CONFIGS = {
         marca: 'panatech',
         baseUrl: 'https://panatech.com.ar/productos/',
         skuPrefix: 'PAN-W-',
-        sysConfigOrderNum: 'SYS_CONFIG_PRODUCTOS_METADATA_PANATECH',
-        sysConfigClientName: 'Metadata Productos Panatech',
-        localCacheFile: path.join(__dirname, 'panatech_metadata_cache.json'),
         maxPages: 12,
-        storeIdEnv: 'TIENDANUBE_PANATECH_STORE_ID',
-        accessTokenEnv: 'TIENDANUBE_PANATECH_ACCESS_TOKEN',
         descuentoEfectivoRatio: 0.85
     },
     incanto: {
         marca: 'incanto',
         baseUrl: 'https://www.incantorosario.com.ar/productos/',
         skuPrefix: 'INC-W-',
-        sysConfigOrderNum: 'SYS_CONFIG_PRODUCTOS_METADATA_INCANTO',
-        sysConfigClientName: 'Metadata Productos Incanto',
-        localCacheFile: path.join(__dirname, 'incanto_metadata_cache.json'),
         maxPages: 25,
-        storeIdEnv: 'TIENDANUBE_INCANTO_STORE_ID',
-        accessTokenEnv: 'TIENDANUBE_INCANTO_ACCESS_TOKEN',
         descuentoEfectivoRatio: 0.85
     }
 };
@@ -475,6 +465,7 @@ function expandApiProducts(rawProducts, descuentoRatio = 0.85) {
                     precioLista,
                     precioEfectivo,
                     stock: varStock,
+                    sinControlStock: v.stock === null,
                     sku: v.sku || null,
                     esVariante: true
                 });
@@ -503,6 +494,7 @@ function expandApiProducts(rawProducts, descuentoRatio = 0.85) {
                 precioLista,
                 precioEfectivo,
                 stock,
+                sinControlStock: v0.stock === null,
                 sku: v0.sku || null,
                 esVariante: false
             });
@@ -512,255 +504,75 @@ function expandApiProducts(rawProducts, descuentoRatio = 0.85) {
     return expanded;
 }
 
-// ── Helper para guardar credenciales de Tiendanube en Supabase ──
-async function guardarCredencialesTiendanube(supabase, brandKey, storeId, accessToken) {
-    if (!supabase) return false;
-    try {
-        const { data: existing } = await supabase
-            .from('ordenes')
-            .select('id, observaciones')
-            .eq('numero_orden', 'SYS_CONFIG_TIENDANUBE')
-            .maybeSingle();
-
-        let cfg = {};
-        if (existing && existing.observaciones) {
-            try { cfg = JSON.parse(existing.observaciones); } catch (_) {}
-        }
-        cfg[brandKey] = { storeId: String(storeId), accessToken: String(accessToken), actualizado_el: new Date().toISOString() };
-        const jsonStr = JSON.stringify(cfg);
-
-        if (existing && existing.id) {
-            await supabase.from('ordenes').update({ observaciones: jsonStr }).eq('id', existing.id);
-        } else {
-            await supabase.from('ordenes').insert([{
-                numero_orden: 'SYS_CONFIG_TIENDANUBE',
-                vendedor: 'sistema',
-                cliente_nombre: 'Credenciales Tiendanube API',
-                total: 0,
-                estado: 'Cancelado',
-                observaciones: jsonStr
-            }]);
-        }
-        return true;
-    } catch (e) {
-        console.error(`[Tiendanube API] Error guardando credenciales de ${brandKey} en Supabase:`, e.message);
-        return false;
-    }
-}
-
 // ── Consulta catálogo completo mediante la API REST oficial de Tiendanube ──
-async function fetchProductosTiendanubeAPI(brandKey, supabase = null) {
+async function fetchProductosTiendanubeAPI(brandKey, supabase) {
     const config = BRAND_CONFIGS[brandKey];
     if (!config) return null;
 
-    let storeId = process.env[config.storeIdEnv];
-    let accessToken = process.env[config.accessTokenEnv];
-
-    // Si no están en variables de entorno (por ejemplo en Vercel antes de cargarlas), consultar en Supabase
-    if ((!storeId || !accessToken) && supabase) {
-        try {
-            const { data: cfgRow } = await supabase
-                .from('ordenes')
-                .select('observaciones')
-                .eq('numero_orden', 'SYS_CONFIG_TIENDANUBE')
-                .maybeSingle();
-
-            if (cfgRow && cfgRow.observaciones) {
-                const parsed = JSON.parse(cfgRow.observaciones);
-                if (parsed && parsed[brandKey]) {
-                    storeId = storeId || parsed[brandKey].storeId;
-                    accessToken = accessToken || parsed[brandKey].accessToken;
-                }
-            }
-        } catch (e) {
-            console.warn(`[Tiendanube API] No se pudieron leer credenciales de Supabase:`, e.message);
-        }
-    }
-
-    if (!storeId || !accessToken) {
-        return null;
-    }
+    const cred = await credencialesTiendanube(supabase, brandKey);
+    if (!cred) return null;
+    const { storeId, accessToken } = cred;
 
     const descuentoRatio = config.descuentoEfectivoRatio || 0.85;
 
-    return new Promise((resolve, reject) => {
-        let allRawProducts = [];
-        let page = 1;
-
-        function fetchNextPage() {
-            const options = {
-                hostname: 'api.tiendanube.com',
-                port: 443,
-                path: `/v1/${storeId}/products?per_page=200&page=${page}`,
-                method: 'GET',
-                headers: {
-                    'Authentication': `bearer ${accessToken}`,
-                    'User-Agent': `RegistradorVentas (${storeId}@tiendanube.com)`,
-                    'Content-Type': 'application/json'
-                },
-                timeout: 15000
-            };
-
-            const req = https.request(options, (res) => {
-                let data = '';
-                res.on('data', chunk => data += chunk);
-                res.on('end', () => {
-                    if (res.statusCode !== 200) {
-                        return reject(new Error(`Tiendanube API HTTP ${res.statusCode}: ${data.substring(0, 200)}`));
-                    }
-                    try {
-                        const prods = JSON.parse(data);
-                        if (!Array.isArray(prods) || prods.length === 0) {
-                            return resolve(expandApiProducts(allRawProducts, descuentoRatio));
-                        }
-                        allRawProducts = allRawProducts.concat(prods);
-                        if (prods.length < 200) {
-                            return resolve(expandApiProducts(allRawProducts, descuentoRatio));
-                        }
-                        page++;
-                        fetchNextPage();
-                    } catch (e) {
-                        reject(new Error(`Error al parsear respuesta JSON de Tiendanube API: ${e.message}`));
-                    }
-                });
-            });
-
-            req.on('timeout', () => {
-                req.destroy();
-                reject(new Error('Timeout al consultar Tiendanube API'));
-            });
-
-            req.on('error', reject);
-            req.end();
-        }
-
-        fetchNextPage();
-    });
+    const crudos = [];
+    for (let page = 1; ; page++) {
+        const res = await fetch(`https://api.tiendanube.com/v1/${storeId}/products?per_page=200&page=${page}`, {
+            headers: {
+                'Authentication': `bearer ${accessToken}`,
+                'User-Agent': `RegistradorVentas (${storeId}@tiendanube.com)`,
+                'Content-Type': 'application/json'
+            },
+            signal: AbortSignal.timeout(15000)
+        });
+        // Tiendanube responde 404 al pedir una página que no existe
+        if (res.status === 404 && page > 1) break;
+        if (!res.ok) throw new Error(`Tiendanube API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        const prods = await res.json();
+        if (!Array.isArray(prods)) throw new Error('Respuesta inesperada de Tiendanube API');
+        crudos.push(...prods);
+        if (prods.length < 200) break;
+    }
+    return expandApiProducts(crudos, descuentoRatio);
 }
 
 // Helper para obtener todos los productos de una marca en Supabase superando el límite de 1000 filas
 async function fetchAllDbProductsByBrand(supabase, marcaTarget) {
-    const allRows = [];
-    let from = 0;
-    const step = 1000;
-
-    while (true) {
-        const { data, error } = await supabase
-            .from('productos')
-            .select('*')
-            .eq('marca', marcaTarget)
-            .order('id', { ascending: true })
-            .range(from, from + step - 1);
-
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-
-        allRows.push(...data);
-        if (data.length < step) break;
-        from += step;
-    }
-
-    return allRows;
+    return traerTodo(() => supabase
+        .from('productos')
+        .select('*')
+        .eq('marca', marcaTarget)
+        .order('id', { ascending: true }));
 }
 
-// Helper para obtener metadatos guardados en Supabase o cache local para cualquier marca
-async function obtenerMetadataMarca(supabase, marca = 'panatech') {
+// Fotos y datos web de los productos de una marca.
+// Con { fresca: true } lee siempre de la base y lanza si falla: obligatorio antes de modificar y guardar.
+// Sin esa opción es sólo para mostrar, y ante una falla devuelve lo último conocido.
+async function obtenerMetadataMarca(supabase, marca = 'panatech', { fresca = false } = {}) {
     const brandKey = (marca || 'panatech').toLowerCase();
-    const config = BRAND_CONFIGS[brandKey];
-    if (!config) return {};
+    if (!BRAND_CONFIGS[brandKey]) return {};
 
     const cacheObj = metadataMemoryCache[brandKey];
-    const ahora = Date.now();
-    if (cacheObj && cacheObj.data && ahora - cacheObj.lastLoaded < 30000) {
+    if (!fresca && cacheObj.data && Date.now() - cacheObj.lastLoaded < 30000) {
         return cacheObj.data;
     }
 
     try {
-        const { data, error } = await supabase
-            .from('ordenes')
-            .select('observaciones')
-            .eq('numero_orden', config.sysConfigOrderNum)
-            .maybeSingle();
-
-        if (error) {
-            console.error(`[Scraper ${brandKey}] Error al leer metadata de Supabase:`, error.message);
-        }
-
-        if (data && data.observaciones) {
-            const parsed = JSON.parse(data.observaciones);
-            if (parsed && typeof parsed === 'object') {
-                metadataMemoryCache[brandKey] = { data: parsed, lastLoaded: ahora };
-                return parsed;
-            }
-        }
+        const data = (await leerConfig(supabase, `metadata_${brandKey}`)) || {};
+        metadataMemoryCache[brandKey] = { data, lastLoaded: Date.now() };
+        return data;
     } catch (err) {
-        console.error(`[Scraper ${brandKey}] Error al parsear metadata de Supabase:`, err);
+        if (fresca) throw err;
+        console.error(err.message);
+        return cacheObj.data || {};
     }
-
-    // Fallback de archivo local si existe
-    if (fs.existsSync(config.localCacheFile)) {
-        try {
-            const raw = fs.readFileSync(config.localCacheFile, 'utf-8');
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object') {
-                metadataMemoryCache[brandKey] = { data: parsed, lastLoaded: ahora };
-                return parsed;
-            }
-        } catch (e) {
-            // Ignorar
-        }
-    }
-
-    const emptyMeta = {};
-    metadataMemoryCache[brandKey] = { data: emptyMeta, lastLoaded: ahora };
-    return emptyMeta;
 }
 
-// Helper para persistir metadatos en Supabase y localmente para cualquier marca
 async function guardarMetadataMarca(supabase, metadata, marca = 'panatech') {
     const brandKey = (marca || 'panatech').toLowerCase();
-    const config = BRAND_CONFIGS[brandKey];
-    if (!config) return;
-
+    if (!BRAND_CONFIGS[brandKey]) return;
+    await guardarConfig(supabase, `metadata_${brandKey}`, metadata);
     metadataMemoryCache[brandKey] = { data: metadata, lastLoaded: Date.now() };
-    const jsonStr = JSON.stringify(metadata);
-
-    // Guardar en archivo local
-    try {
-        fs.writeFileSync(config.localCacheFile, jsonStr, 'utf-8');
-    } catch (e) {
-        // En entornos serverless read-only se ignora error de escritura local
-    }
-
-    try {
-        const { data: existente } = await supabase
-            .from('ordenes')
-            .select('id')
-            .eq('numero_orden', config.sysConfigOrderNum)
-            .maybeSingle();
-
-        if (existente && existente.id) {
-            const { error: updateErr } = await supabase
-                .from('ordenes')
-                .update({ observaciones: jsonStr })
-                .eq('id', existente.id);
-            if (updateErr) console.error(`[Scraper ${brandKey}] Error al actualizar metadata en Supabase:`, updateErr.message);
-        } else {
-            const { error: insertErr } = await supabase
-                .from('ordenes')
-                .insert([{
-                    numero_orden: config.sysConfigOrderNum,
-                    vendedor: 'sistema',
-                    cliente_nombre: config.sysConfigClientName,
-                    total: 0,
-                    estado: 'Cancelado',
-                    observaciones: jsonStr
-                }]);
-            if (insertErr) console.error(`[Scraper ${brandKey}] Error al insertar metadata en Supabase:`, insertErr.message);
-        }
-    } catch (err) {
-        console.error(`[Scraper ${brandKey}] Error al guardar metadata en Supabase:`, err);
-    }
 }
 
 // Función genérica de Sincronización y Unificación para Panatech o Incanto
@@ -773,6 +585,10 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
 
     const inicio = Date.now();
     console.log(`[Sync ${brandKey.toUpperCase()}] Iniciando sincronización completa...`);
+
+    // 0. Avisar a la tienda las ventas que quedaron pendientes, para que su stock ya las incluya
+    const metadata = await obtenerMetadataMarca(supabase, brandKey, { fresca: true });
+    const stockWeb = await enviarStockPendiente(supabase, brandKey, metadata);
 
     // 1. Obtener productos de la tienda (vía API oficial de Tiendanube si hay credenciales, o fallback a scraper web)
     let scraped = null;
@@ -801,43 +617,28 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
     // 2. Traer TODOS los productos de la marca desde la base de datos
     const dbProds = await fetchAllDbProductsByBrand(supabase, brandKey);
 
-    // 3. Traer metadatos previos
-    const metadata = await obtenerMetadataMarca(supabase, brandKey);
-
-    // Obtener qué productos tienen ventas registradas en orden_detalles (en lotes si son muchos)
-    const allDbIds = (dbProds || []).map(p => p.id);
-    const idsConVentas = new Set();
-    if (allDbIds.length > 0) {
-        try {
-            const chunkSize = 500;
-            for (let i = 0; i < allDbIds.length; i += chunkSize) {
-                const sliceIds = allDbIds.slice(i, i + chunkSize);
-                const { data: ventasRef } = await supabase
-                    .from('orden_detalles')
-                    .select('producto_id')
-                    .in('producto_id', sliceIds);
-                if (ventasRef) {
-                    ventasRef.forEach(v => idsConVentas.add(v.producto_id));
-                }
-            }
-        } catch (e) {
-            console.warn(`[Scraper ${brandKey.toUpperCase()}] No se pudo verificar orden_detalles:`, e.message);
-        }
+    // 3. Ventas que la tienda todavía no conoce: se restan del stock web para no "deshacerlas"
+    const pendientesWeb = new Map();
+    const movimientos = await traerTodo(() => supabase.from('movimientos_stock').select('id, producto_id, delta')
+        .eq('marca', brandKey).eq('web_estado', 'pendiente').order('id', { ascending: true }));
+    for (const m of movimientos) {
+        pendientesWeb.set(m.producto_id, (pendientesWeb.get(m.producto_id) || 0) + m.delta);
     }
 
-    // Agrupar en DB por nombre normalizado para unificación
-    const productosPorNombre = new Map();
-    for (const p of (dbProds || [])) {
-        const norm = normalizeName(p.nombre);
-        if (!productosPorNombre.has(norm)) {
-            productosPorNombre.set(norm, []);
-        }
-        productosPorNombre.get(norm).push(p);
+    // Productos con ventas registradas: nunca se borran. Si no se puede verificar, se aborta.
+    const allDbIds = dbProds.map(p => p.id);
+    const idsConVentas = new Set();
+    for (let i = 0; i < allDbIds.length; i += 200) {
+        const sliceIds = allDbIds.slice(i, i + 200);
+        const ventas = await traerTodo(() => supabase.from('orden_detalles').select('id, producto_id')
+            .in('producto_id', sliceIds).order('id', { ascending: true }));
+        ventas.forEach(v => idsConVentas.add(v.producto_id));
     }
 
     let actualizados = 0;
     let nuevos = 0;
     let sinCambios = 0;
+    let errores = 0;
     let duplicadosUnificados = 0;
 
     const toInsert = [];
@@ -919,8 +720,11 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
         if (principal) {
             matchedDbIds.add(principal.id);
 
+            const stockObjetivo = sp.sinControlStock
+                ? sp.stock
+                : Math.max(0, sp.stock + (pendientesWeb.get(principal.id) || 0));
             const precioDifiere = Math.abs((parseFloat(principal.precio) || 0) - sp.precioEfectivo) > 0.01;
-            const stockDifiere = (parseInt(principal.stock, 10) || 0) !== sp.stock;
+            const stockDifiere = (parseInt(principal.stock, 10) || 0) !== stockObjetivo;
             const varianteDifiere = sp.variantName && sp.variantName !== 'Única' && principal.variante !== sp.variantName;
 
             const nuevaVariante = (sp.variantName && sp.variantName !== 'Única') ? sp.variantName : (principal.variante || 'Única');
@@ -929,7 +733,7 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
                 toUpdate.push({
                     id: principal.id,
                     precio: sp.precioEfectivo,
-                    stock: sp.stock,
+                    stock: stockObjetivo,
                     variante: nuevaVariante
                 });
                 actualizados++;
@@ -946,6 +750,7 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
                 precio_lista: sp.precioLista,
                 precio_efectivo: sp.precioEfectivo,
                 synced_web: true,
+                sin_control_stock: !!sp.sinControlStock,
                 ultima_sync: new Date().toISOString()
             };
 
@@ -1003,12 +808,17 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
         const concurrency = 20;
         for (let i = 0; i < toUpdate.length; i += concurrency) {
             const group = toUpdate.slice(i, i + concurrency);
-            await Promise.all(group.map(u =>
+            const resultados = await Promise.all(group.map(u =>
                 supabase
                     .from('productos')
                     .update({ precio: u.precio, stock: u.stock, variante: u.variante })
                     .eq('id', u.id)
             ));
+            const conError = resultados.filter(r => r.error);
+            if (conError.length > 0) {
+                console.error(`[Sync ${brandKey.toUpperCase()}] ${conError.length} productos sin actualizar:`, conError[0].error.message);
+                errores += conError.length;
+            }
         }
     }
 
@@ -1038,12 +848,14 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
                             precio_lista: origin.precioLista,
                             precio_efectivo: origin.precioEfectivo,
                             synced_web: true,
+                            sin_control_stock: !!origin.sinControlStock,
                             ultima_sync: new Date().toISOString()
                         };
                     }
                 }
             } else if (insertErr) {
                 console.error(`[Scraper ${brandKey.toUpperCase()}] Error insertando lote de nuevos productos:`, insertErr.message);
+                errores += batch.length;
             }
         }
     }
@@ -1053,9 +865,8 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
         const chunkSize = 200;
         for (let i = 0; i < idsToDelete.length; i += chunkSize) {
             const slice = idsToDelete.slice(i, i + chunkSize);
-            try {
-                await supabase.from('productos').delete().in('id', slice);
-            } catch (e) {
+            const { error: errBorrar } = await supabase.from('productos').delete().in('id', slice);
+            if (errBorrar) {
                 await supabase.from('productos').update({ stock: 0 }).in('id', slice);
             }
         }
@@ -1094,6 +905,7 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
         nuevos,
         sinCambios,
         duplicadosUnificados,
+        errores,
         duracion_ms: Date.now() - inicio
     };
 
@@ -1110,59 +922,18 @@ async function sincronizarProductosMarca(supabase, marca = 'panatech') {
         nuevos,
         sinCambios,
         duplicadosUnificados,
+        errores,
+        stockWeb,
         duracionMs: Date.now() - inicio,
         fecha: metadata._info.ultima_sincronizacion
     };
 }
 
-// Wrappers compatibles con Panatech e Incanto
-async function scrapePanatechProductos() {
-    return scrapeTiendaProductos('panatech');
-}
-
-async function scrapeIncantoProductos() {
-    return scrapeTiendaProductos('incanto');
-}
-
-async function sincronizarProductosPanatech(supabase) {
-    return sincronizarProductosMarca(supabase, 'panatech');
-}
-
-async function sincronizarProductosIncanto(supabase) {
-    return sincronizarProductosMarca(supabase, 'incanto');
-}
-
-async function obtenerMetadataPanatech(supabase) {
-    return obtenerMetadataMarca(supabase, 'panatech');
-}
-
-async function obtenerMetadataIncanto(supabase) {
-    return obtenerMetadataMarca(supabase, 'incanto');
-}
-
-async function guardarMetadataPanatech(supabase, metadata) {
-    return guardarMetadataMarca(supabase, metadata, 'panatech');
-}
-
-async function guardarMetadataIncanto(supabase, metadata) {
-    return guardarMetadataMarca(supabase, metadata, 'incanto');
-}
-
 module.exports = {
-    fetchProductosTiendanubeAPI,
-    guardarCredencialesTiendanube,
-    scrapeTiendaProductos,
-    scrapePanatechProductos,
-    scrapeIncantoProductos,
+    expandApiProducts,
     sincronizarProductosMarca,
-    sincronizarProductosPanatech,
-    sincronizarProductosIncanto,
     obtenerMetadataMarca,
-    obtenerMetadataPanatech,
-    obtenerMetadataIncanto,
     guardarMetadataMarca,
-    guardarMetadataPanatech,
-    guardarMetadataIncanto,
     fetchAllDbProductsByBrand,
     normalizeName
 };

@@ -122,8 +122,7 @@ let PERMISOS_ACTUALES = {
     nueva_orden: false,
     busqueda: false,
     stock: false,
-    informes: false,
-    mayorista: false
+    informes: false
 };
 let ES_ADMIN = false;
 
@@ -214,9 +213,6 @@ function aplicarPermisosEnUI() {
     const puedeStock = ES_ADMIN || !!PERMISOS_ACTUALES.stock;
     const puedeInformes = ES_ADMIN || !!PERMISOS_ACTUALES.informes;
 
-    const esIncanto = MARCA_ACTUAL === 'incanto';
-    const puedeMayorista = esIncanto && (ES_ADMIN || !!PERMISOS_ACTUALES.mayorista);
-
     // 1. Botón de Nueva Orden
     const sideNavNueva = document.getElementById('sideNavNueva');
     const bottomNavNueva = document.getElementById('bottomNavNueva');
@@ -259,31 +255,9 @@ function aplicarPermisosEnUI() {
         else bottomNavUsuarios.classList.add('hidden');
     }
 
-    // 6. Botón Incanto Mayorista (SOLO para Incanto y si tiene permiso o es admin)
-    const sideNavMayorista = document.getElementById('sideNavMayorista');
-    const bottomNavMayorista = document.getElementById('bottomNavMayorista');
-    if (sideNavMayorista) {
-        sideNavMayorista.style.display = puedeMayorista ? 'flex' : 'none';
-        if (puedeMayorista) sideNavMayorista.classList.remove('hidden');
-        else sideNavMayorista.classList.add('hidden');
-    }
-    if (bottomNavMayorista) {
-        bottomNavMayorista.style.display = puedeMayorista ? 'flex' : 'none';
-        if (puedeMayorista) bottomNavMayorista.classList.remove('hidden');
-        else bottomNavMayorista.classList.add('hidden');
-    }
-
     // Lógica de redirección de sección inicial según permisos:
     if (!puedeNueva && SECCION_ACTUAL === 'nueva') {
-        if (puedeMayorista) {
-            cambiarSeccion('mayorista');
-        } else if (puedeBusqueda) {
-            cambiarSeccion('busqueda');
-        } else if (puedeStock) {
-            cambiarSeccion('stock');
-        } else if (puedeInformes) {
-            cambiarSeccion('informes');
-        }
+        cambiarSeccion('nueva');
     }
 }
 
@@ -672,6 +646,7 @@ async function guardarOrden(e) {
         const data = await res.json();
 
         if (data.success) {
+            avisarEstadoStockWeb(data.stockWeb);
             if (!ordenId) {
                 document.getElementById('modalNumOrden').textContent = data.numero_orden;
                 ultimaOrdenGuardada = { ...payload, numero_orden: data.numero_orden };
@@ -819,7 +794,6 @@ let SECCION_ACTUAL = 'nueva';
 
 function cambiarSeccion(seccion) {
     const esIncanto = MARCA_ACTUAL === 'incanto';
-    const puedeMayorista = esIncanto && (ES_ADMIN || !!PERMISOS_ACTUALES.mayorista);
     const puedeStock = ES_ADMIN || !!PERMISOS_ACTUALES.stock;
     const puedeInformes = ES_ADMIN || !!PERMISOS_ACTUALES.informes;
     const puedeNueva = ES_ADMIN || !!PERMISOS_ACTUALES.nueva_orden;
@@ -827,16 +801,15 @@ function cambiarSeccion(seccion) {
     const puedeUsuarios = ES_ADMIN || (USUARIO_ACTUAL || '').toLowerCase().trim() === 'npanadisi';
 
     // Validar permisos de la sección solicitada
-    if (seccion === 'mayorista' && !puedeMayorista) seccion = 'nueva';
     if (seccion === 'usuarios' && !puedeUsuarios) seccion = 'nueva';
     if (seccion === 'informes' && !puedeInformes) seccion = 'nueva';
     if (seccion === 'stock' && !puedeStock) seccion = 'nueva';
     if (seccion === 'busqueda' && !puedeBusqueda) seccion = 'nueva';
     if (seccion === 'nueva' && !puedeNueva) {
-        if (puedeMayorista) seccion = 'mayorista';
-        else if (puedeBusqueda) seccion = 'busqueda';
+        if (puedeBusqueda) seccion = 'busqueda';
         else if (puedeStock) seccion = 'stock';
         else if (puedeInformes) seccion = 'informes';
+        else seccion = 'sin_permisos';
     }
 
     SECCION_ACTUAL = seccion;
@@ -845,7 +818,7 @@ function cambiarSeccion(seccion) {
     const secciones = {
         nueva: document.getElementById('seccionNuevaOrden'),
         busqueda: document.getElementById('seccionBusquedaOrdenes'),
-        mayorista: document.getElementById('seccionMayorista'),
+        sin_permisos: document.getElementById('seccionSinPermisos'),
         stock: document.getElementById('seccionStock'),
         informes: document.getElementById('seccionInformes'),
         usuarios: document.getElementById('seccionUsuarios')
@@ -876,7 +849,6 @@ function cambiarSeccion(seccion) {
         busqueda: document.getElementById('sideNavBusqueda'),
         stock: document.getElementById('sideNavStock'),
         informes: document.getElementById('btnMenuInformes'),
-        mayorista: document.getElementById('sideNavMayorista'),
         usuarios: document.getElementById('btnMenuUsuarios')
     };
 
@@ -885,21 +857,8 @@ function cambiarSeccion(seccion) {
         busqueda: document.getElementById('bottomNavBusqueda'),
         stock: document.getElementById('bottomNavStock'),
         informes: document.getElementById('bottomNavInformes'),
-        mayorista: document.getElementById('bottomNavMayorista'),
         usuarios: document.getElementById('bottomNavUsuarios')
     };
-
-    // Visibilidad especial de Mayorista
-    if (sideBtns.mayorista) {
-        sideBtns.mayorista.style.display = puedeMayorista ? 'flex' : 'none';
-        if (!puedeMayorista) sideBtns.mayorista.classList.add('hidden');
-        else sideBtns.mayorista.classList.remove('hidden');
-    }
-    if (bottomBtns.mayorista) {
-        bottomBtns.mayorista.style.display = puedeMayorista ? 'flex' : 'none';
-        if (!puedeMayorista) bottomBtns.mayorista.classList.add('hidden');
-        else bottomBtns.mayorista.classList.remove('hidden');
-    }
 
     // Estilos del menú lateral Desktop
     const classInactivoSide = "w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-700/70 transition border border-transparent";
@@ -907,7 +866,6 @@ function cambiarSeccion(seccion) {
     if (sideBtns.busqueda) sideBtns.busqueda.className = seccion === 'busqueda' ? `w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold transition ${bgActivo} text-white shadow-lg` : classInactivoSide;
     if (sideBtns.stock) sideBtns.stock.className = seccion === 'stock' ? `w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold transition bg-amber-600 text-white shadow-lg` : "w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold text-amber-400 hover:bg-slate-700/70 transition border border-amber-500/20 bg-slate-900/40";
     if (sideBtns.informes) sideBtns.informes.className = seccion === 'informes' ? `w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold transition bg-emerald-600 text-white shadow-lg` : "w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold text-emerald-300 hover:bg-slate-700/70 transition border border-emerald-500/30 bg-emerald-950/40";
-    if (sideBtns.mayorista) sideBtns.mayorista.className = seccion === 'mayorista' ? `w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold transition bg-pink-600 text-white shadow-lg` : "w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold text-pink-300 hover:bg-slate-700/70 transition border border-pink-500/40 bg-pink-950/40";
     if (sideBtns.usuarios) sideBtns.usuarios.className = seccion === 'usuarios' ? `w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold transition bg-violet-600 text-white shadow-lg` : "w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold text-violet-300 hover:bg-slate-700/70 transition border border-violet-500/40 bg-violet-950/40";
 
     // Estilos de la barra inferior Móvil
@@ -916,14 +874,15 @@ function cambiarSeccion(seccion) {
     if (bottomBtns.busqueda) bottomBtns.busqueda.className = seccion === 'busqueda' ? `flex flex-col items-center justify-center py-1 px-3 rounded-xl transition ${textActivo} font-bold` : classInactivoBottom;
     if (bottomBtns.stock) bottomBtns.stock.className = seccion === 'stock' ? `flex flex-col items-center justify-center py-1 px-3 rounded-xl transition text-amber-400 font-bold` : classInactivoBottom;
     if (bottomBtns.informes) bottomBtns.informes.className = seccion === 'informes' ? `flex flex-col items-center justify-center py-1 px-3 rounded-xl transition text-emerald-400 font-bold` : classInactivoBottom;
-    if (bottomBtns.mayorista) bottomBtns.mayorista.className = seccion === 'mayorista' ? `flex flex-col items-center justify-center py-1 px-3 rounded-xl transition text-pink-400 font-bold` : classInactivoBottom;
     if (bottomBtns.usuarios) bottomBtns.usuarios.className = seccion === 'usuarios' ? `flex flex-col items-center justify-center py-1 px-3 rounded-xl transition text-violet-400 font-bold` : classInactivoBottom;
+
+    // Los estilos de arriba reemplazan todas las clases: volver a ocultar lo que no corresponde
+    [sideBtns.informes, bottomBtns.informes].forEach(b => b && b.classList.toggle('hidden', !puedeInformes));
+    [sideBtns.usuarios, bottomBtns.usuarios].forEach(b => b && b.classList.toggle('hidden', !puedeUsuarios));
 
     // Disparadores específicos por sección
     if (seccion === 'busqueda') {
         ejecutarBusquedaAvanzada();
-    } else if (seccion === 'mayorista') {
-        inicializarModuloMayorista();
     } else if (seccion === 'stock') {
         configurarEncabezadoStock();
         cargarCatalogoProductos();
@@ -952,8 +911,8 @@ function renderizarTarjetaOrden(o) {
     if (o.estado === 'Finalizado') { colorBorder = 'border-emerald-700/60 bg-emerald-950/30'; colorTexto = 'text-emerald-400'; }
     if (o.estado === 'Cancelado') { colorBorder = 'border-rose-700/60 bg-rose-950/30'; colorTexto = 'text-rose-400'; }
 
-    const vendedorTxt = o.vendedor ? `• 👤 ${o.vendedor}` : '';
-    const telefonoTxt = o.cliente_telefono ? `• 📞 ${o.cliente_telefono}` : '';
+    const vendedorTxt = o.vendedor ? `• 👤 ${escapeHtml(o.vendedor)}` : '';
+    const telefonoTxt = o.cliente_telefono ? `• 📞 ${escapeHtml(o.cliente_telefono)}` : '';
 
     return `
         <div class="p-3 bg-slate-900/90 hover:bg-slate-900 rounded-xl border ${colorBorder} transition flex flex-col justify-between gap-2 text-xs group shadow-sm">
@@ -962,7 +921,7 @@ function renderizarTarjetaOrden(o) {
                     <div>
                         <div class="font-black text-white flex items-center gap-1.5 flex-wrap">
                             <span class="text-sm font-black tracking-wide">${o.numero_orden}</span>
-                            <span class="font-bold text-slate-200 text-xs truncate max-w-[170px]">${o.cliente_nombre || 'Cliente S/D'}</span>
+                            <span class="font-bold text-slate-200 text-xs truncate max-w-[170px]">${escapeHtml(o.cliente_nombre || 'Cliente S/D')}</span>
                         </div>
                         <div class="text-[10px] text-slate-400 flex items-center gap-1.5 mt-1 flex-wrap">
                             <span>📅 ${formatearFechaVista(o.fecha)}</span>
@@ -973,13 +932,13 @@ function renderizarTarjetaOrden(o) {
                     </div>
                     <div class="text-right whitespace-nowrap">
                         <div class="font-extrabold text-emerald-400 text-sm sm:text-base">$${parseFloat(o.total || 0).toFixed(2)}</div>
-                        <span class="text-[9px] uppercase font-bold text-slate-400 block">${o.metodo_pago || 'S/D'}</span>
+                        <span class="text-[9px] uppercase font-bold text-slate-400 block">${escapeHtml(o.metodo_pago || 'S/D')}</span>
                     </div>
                 </div>
 
                 ${o.observaciones ? `
                     <div class="text-[10px] text-slate-400 italic bg-slate-950/50 p-1.5 rounded mt-1.5 line-clamp-1 border border-slate-800">
-                        📝 ${o.observaciones}
+                        📝 ${escapeHtml(o.observaciones)}
                     </div>
                 ` : ''}
             </div>
@@ -998,7 +957,7 @@ function renderizarTarjetaOrden(o) {
                 </div>
 
                 <div class="flex items-center gap-1.5">
-                    <button type="button" onclick="imprimirEtiquetaDirecta(${JSON.stringify(o).replace(/"/g, '&quot;')})" title="Imprimir Etiqueta" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white px-2 py-1 rounded-md text-[11px] border border-slate-700 transition flex items-center gap-1">
+                    <button type="button" onclick="imprimirEtiquetaDirecta(${escapeHtml(JSON.stringify(o))})" title="Imprimir Etiqueta" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white px-2 py-1 rounded-md text-[11px] border border-slate-700 transition flex items-center gap-1">
                         🖨️ <span class="hidden sm:inline">Ticket</span>
                     </button>
                     <button type="button" onclick="cargarOrdenEnFormulario('${o.numero_orden}')" title="Editar Pedido" class="bg-sky-600/30 hover:bg-sky-600/50 text-sky-300 px-2.5 py-1 rounded-md text-[11px] font-bold border border-sky-500/40 transition flex items-center gap-1">
@@ -1087,6 +1046,7 @@ async function cambiarEstadoRapido(ordenId, nuevoEstado) {
         const data = await res.json();
         if (data.success) {
             showToast(`Estado actualizado a: ${nuevoEstado}`, 'success');
+            avisarEstadoStockWeb(data.stockWeb);
             ejecutarBusquedaAvanzada();
             cargarMetricasHoy();
         } else {
@@ -1909,6 +1869,16 @@ async function ejecutarImportacionExcel(event) {
     }
 }
 
+// Avisa sólo si algo quedó sin descontar en la tienda online
+function avisarEstadoStockWeb(stockWeb) {
+    if (!stockWeb) return;
+    if (stockWeb.revisar) {
+        showToast('La tienda online no confirmó un descuento de stock. Revisá ese producto en Tiendanube.', 'warning');
+    } else if (stockWeb.error || stockWeb.pendientes) {
+        showToast('Hay stock sin descontar en la tienda online. Se reintenta en la próxima sincronización.', 'warning');
+    }
+}
+
 // Sincronización Web con la tienda online (panatech.com.ar o incantorosario.com.ar)
 async function ejecutarSincronizacionWebPanatech() {
     const btn = document.getElementById('btnSyncWebPanatech');
@@ -1932,6 +1902,8 @@ async function ejecutarSincronizacionWebPanatech() {
 
         if (data.success) {
             showToast(`¡Sincronización exitosa! ${data.totalWeb} productos en web: ${data.actualizados} actualizados, ${data.nuevos} nuevos.`, 'success');
+            if (data.errores) showToast(`${data.errores} productos no se pudieron guardar. Volvé a sincronizar.`, 'warning');
+            avisarEstadoStockWeb(data.stockWeb);
             await cargarCatalogoProductos();
         } else {
             showToast('Error en sincronización: ' + (data.error || ''), 'error');
@@ -2604,14 +2576,14 @@ function imprimirTicketPlantilla(cliente, telefono, modo, direccion, horario, co
                 
                 <div class="field">
                     <span class="label">👤 Cliente</span>
-                    <span class="value">${cliente || '-'}</span>
+                    <span class="value">${escapeHtml(cliente || '-')}</span>
                 </div>
 
                 <div class="field">
                     <span class="label">Teléfono</span>
                     <span class="value">
                         <img src="/logos/whatsapp.png" class="icon-img" alt="WA" onerror="this.src='https://cdn-icons-png.flaticon.com/512/733/733585.png'">
-                        ${telefono || '-'}
+                        ${escapeHtml(telefono || '-')}
                     </span>
                 </div>
 
@@ -2626,11 +2598,11 @@ function imprimirTicketPlantilla(cliente, telefono, modo, direccion, horario, co
                 ${modo === 'Envio' ? `
                     <div class="field">
                         <span class="label">📍 Dirección Envío</span>
-                        <span class="value">${direccion || '-'}</span>
+                        <span class="value">${escapeHtml(direccion || '-')}</span>
                     </div>
                     <div class="field">
                         <span class="label">🕒 Horario</span>
-                        <span class="value">${horario || '-'}</span>
+                        <span class="value">${escapeHtml(horario || '-')}</span>
                     </div>
                 ` : ''}
 
@@ -2717,7 +2689,6 @@ async function cargarListaUsuarios() {
                 if (u.incanto.permisos?.busqueda) incaPermisos.push('Buscar');
                 if (u.incanto.permisos?.stock) incaPermisos.push('Stock');
                 if (u.incanto.permisos?.informes) incaPermisos.push('Informes');
-                if (u.incanto.permisos?.mayorista) incaPermisos.push('Mayorista');
             }
 
             return `
@@ -2779,7 +2750,6 @@ function mostrarFormularioNuevoUsuario() {
     document.getElementById('p_inca_busqueda').checked = false;
     document.getElementById('p_inca_stock').checked = false;
     document.getElementById('p_inca_informes').checked = false;
-    document.getElementById('p_inca_mayorista').checked = false;
 
     togglePermisosMarca('panatech');
     togglePermisosMarca('incanto');
@@ -2846,7 +2816,6 @@ function editarUsuario(username) {
     document.getElementById('p_inca_busqueda').checked = !!u.incanto?.permisos?.busqueda;
     document.getElementById('p_inca_stock').checked = !!u.incanto?.permisos?.stock;
     document.getElementById('p_inca_informes').checked = !!u.incanto?.permisos?.informes;
-    document.getElementById('p_inca_mayorista').checked = !!u.incanto?.permisos?.mayorista;
 
     togglePermisosMarca('panatech');
     togglePermisosMarca('incanto');
@@ -2896,8 +2865,7 @@ async function guardarUsuarioForm() {
                     nueva_orden: habIncanto && document.getElementById('p_inca_nueva').checked,
                     busqueda: habIncanto && document.getElementById('p_inca_busqueda').checked,
                     stock: habIncanto && document.getElementById('p_inca_stock').checked,
-                    informes: habIncanto && document.getElementById('p_inca_informes').checked,
-                    mayorista: habIncanto && document.getElementById('p_inca_mayorista').checked
+                    informes: habIncanto && document.getElementById('p_inca_informes').checked
                 }
             }
         }
@@ -2948,911 +2916,4 @@ async function eliminarUsuario(username) {
     } catch (err) {
         showToast('Error de conexión al eliminar usuario.', 'error');
     }
-}
-
-// ==========================================
-// MÓDULO INCANTO MAYORISTA (JS)
-// ==========================================
-let cotizacionDolarMep = 1540;
-let modoMonedaMayorista = 'ARS'; // 'ARS' o 'USD'
-let metricasMayoristaMemoria = { ventasMes: 0, cantidadSplash: 0, valorEstimado: 0 };
-let productosMayoristaMemoria = []; // Stock Mayorista (marca: incanto_mayorista)
-let catalogoOrigenIncantoMemoria = []; // Catálogo completo de Incanto para elegir al comprar
-let transaccionesMayoristaMemoria = [];
-
-let carritoVentaMayorista = [];
-let carritoCompraMayorista = [];
-let filtroTextoStockMayorista = '';
-
-async function inicializarModuloMayorista() {
-    await Promise.all([
-        cargarCotizacionMep(),
-        cargarMetricasMayorista(),
-        cargarProductosMayorista(),
-        cargarCatalogoOrigenMayorista(),
-        cargarTransaccionesMayorista()
-    ]);
-}
-
-// Cargar Dólar MEP
-async function cargarCotizacionMep(forzarAlerta = false) {
-    const display = document.getElementById('valorDolarMepDisplay');
-    try {
-        const res = await fetch('/api/dolar/mep');
-        const data = await res.json();
-        cotizacionDolarMep = parseFloat(data.venta || data.mep) || 1540;
-        if (display) {
-            display.textContent = `$${cotizacionDolarMep.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        }
-        if (forzarAlerta) {
-            showToast(`Cotización MEP actualizada: $${cotizacionDolarMep.toFixed(2)}`, 'info');
-            actualizarValorEstimadoDisplay();
-        }
-    } catch (err) {
-        console.error('Error al obtener MEP:', err);
-        if (display) display.textContent = `$${cotizacionDolarMep.toFixed(2)}`;
-    }
-}
-
-// Cargar Métricas (Ventas del mes, Cantidad Splash, Valor estimado)
-async function cargarMetricasMayorista() {
-    try {
-        const res = await fetch('/api/mayorista/metricas');
-        const data = await res.json();
-        metricasMayoristaMemoria = data || { ventasMes: 0, cantidadSplash: 0, valorEstimado: 0 };
-
-        // 1. Ventas del mes
-        const elVentas = document.getElementById('kpiMayoristaVentasMes');
-        if (elVentas) {
-            elVentas.textContent = `$${(parseFloat(data.ventasMes) || 0).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        }
-
-        // 2. Cantidad de Splash
-        const elSplash = document.getElementById('kpiMayoristaSplash');
-        if (elSplash) {
-            elSplash.textContent = `${data.cantidadSplash || 0} un.`;
-        }
-
-        // 3. Valor estimado ($ / u$d)
-        actualizarValorEstimadoDisplay();
-    } catch (err) {
-        console.error('Error al cargar métricas mayorista:', err);
-    }
-}
-
-// Alternar entre $ y u$d con el botón de flechitas ⇄
-function alternarMonedaMayorista() {
-    modoMonedaMayorista = (modoMonedaMayorista === 'ARS') ? 'USD' : 'ARS';
-    actualizarValorEstimadoDisplay();
-}
-
-function actualizarValorEstimadoDisplay() {
-    const label = document.getElementById('kpiMayoristaValorLabel');
-    const monto = document.getElementById('kpiMayoristaValorMonto');
-    const sub = document.getElementById('kpiMayoristaValorSub');
-    if (!label || !monto) return;
-
-    const valorArs = parseFloat(metricasMayoristaMemoria.valorEstimado) || 0;
-
-    if (modoMonedaMayorista === 'ARS') {
-        label.textContent = 'Valor estimado en $';
-        monto.textContent = `$${valorArs.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        if (sub) sub.textContent = 'Inventario mayorista total';
-    } else {
-        const mepVal = cotizacionDolarMep > 0 ? cotizacionDolarMep : 1540;
-        const valorUsd = valorArs / mepVal;
-        label.textContent = 'Valor estimado en u$d';
-        monto.textContent = `u$d ${valorUsd.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        if (sub) sub.textContent = `Cotización MEP: $${mepVal.toLocaleString('es-AR', { minimumFractionDigits: 2 })}`;
-    }
-}
-
-// Cargar Stock Mayorista propio (`incanto_mayorista`) y renderizar el módulo Stock Mayorista
-async function cargarProductosMayorista() {
-    try {
-        const res = await fetch('/api/mayorista/productos');
-        const data = await res.json();
-        productosMayoristaMemoria = Array.isArray(data) ? data : [];
-        renderizarStockMayoristaModulo();
-    } catch (err) {
-        console.error('Error al cargar stock mayorista:', err);
-    }
-}
-
-// Cargar catálogo base de productos de Incanto para el selector de Compras Mayoristas
-async function cargarCatalogoOrigenMayorista() {
-    try {
-        const res = await fetch('/api/mayorista/catalogo-origen');
-        const data = await res.json();
-        catalogoOrigenIncantoMemoria = Array.isArray(data) ? data : [];
-    } catch (err) {
-        console.error('Error al cargar catálogo origen Incanto:', err);
-    }
-}
-
-function filtrarVistaStockMayorista(val) {
-    filtroTextoStockMayorista = (val || '').trim().toLowerCase();
-    renderizarStockMayoristaModulo();
-}
-
-function renderizarStockMayoristaModulo() {
-    const grid = document.getElementById('contenedorStockMayoristaGrid');
-    const badge = document.getElementById('badgeCountStockMayorista');
-    if (!grid) return;
-
-    const conStockTotal = productosMayoristaMemoria.reduce((acc, p) => acc + (parseInt(p.stock) || 0), 0);
-    if (badge) {
-        badge.textContent = `${productosMayoristaMemoria.length} prod. (${conStockTotal} un.)`;
-    }
-
-    let filtrados = productosMayoristaMemoria;
-    if (filtroTextoStockMayorista) {
-        filtrados = filtrados.filter(p =>
-            (p.nombre || '').toLowerCase().includes(filtroTextoStockMayorista) ||
-            (p.codigo_sku || '').toLowerCase().includes(filtroTextoStockMayorista)
-        );
-    }
-
-    if (filtrados.length === 0) {
-        grid.innerHTML = `
-            <div class="col-span-full py-6 text-center text-xs text-slate-400 italic bg-slate-900/50 rounded-xl border border-slate-800">
-                ${productosMayoristaMemoria.length === 0
-                    ? 'Aún no hay productos cargados en el Stock Mayorista. Registrá una Compra Mayorista abajo para sumar stock.'
-                    : 'No se encontraron productos en el Stock Mayorista con ese filtro.'}
-            </div>
-        `;
-        return;
-    }
-
-    grid.innerHTML = filtrados.map(p => {
-        const stock = parseInt(p.stock) || 0;
-        const precio = parseFloat(p.precio) || 0;
-        const badgeColor = stock > 0
-            ? 'bg-emerald-950/90 text-emerald-400 border-emerald-700/60'
-            : 'bg-rose-950/90 text-rose-400 border-rose-700/60';
-
-        return `
-            <div class="bg-slate-900/90 border border-slate-700/70 hover:border-pink-500/40 p-2.5 rounded-xl flex items-center justify-between gap-2.5 text-xs transition shadow-sm">
-                <div class="flex items-center gap-2.5 min-w-0">
-                    <img src="${p.imagen_url || '/img/no-image.svg'}" onerror="this.onerror=null;this.src='/img/no-image.svg';" class="w-10 h-10 rounded-lg object-contain bg-slate-950 border border-slate-800 shrink-0">
-                    <div class="min-w-0">
-                        <strong class="text-white block truncate" title="${escapeHtml(p.nombre)}">${escapeHtml(p.nombre)}</strong>
-                        <span class="text-[10px] text-slate-400 block">Ref: <b class="text-emerald-400">$${precio.toLocaleString('es-AR', { minimumFractionDigits: 2 })}</b></span>
-                    </div>
-                </div>
-                <div class="flex items-center gap-1.5 shrink-0">
-                    <span class="px-2 py-1 rounded-lg border text-[11px] font-black ${badgeColor}">
-                        ${stock} un.
-                    </span>
-                    <button type="button" onclick="seleccionarRapidoDesdeStockMayorista(${p.id})" title="Vender este producto" class="bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 p-1.5 rounded-lg text-[11px] transition">
-                        🛍️
-                    </button>
-                    <button type="button" onclick="eliminarProductoStockMayorista(${p.id}, '${escapeHtml(p.nombre)}')" title="Quitar del Stock Mayorista" class="bg-slate-800 hover:bg-rose-900/80 text-slate-400 hover:text-rose-200 border border-slate-700 p-1.5 rounded-lg text-[11px] transition">
-                        🗑️
-                    </button>
-                </div>
-            </div>
-        `;
-    }).join('');
-}
-
-function seleccionarRapidoDesdeStockMayorista(id) {
-    const prod = productosMayoristaMemoria.find(p => String(p.id) === String(id));
-    if (!prod) return;
-    seleccionarProductoMayorista('venta', prod.id, prod.nombre, prod.precio || 0, prod.stock || 0);
-    document.getElementById('mayVentaCantidad')?.focus();
-    showToast(`Producto "${prod.nombre}" seleccionado para la venta.`, 'info');
-}
-
-async function eliminarProductoStockMayorista(id, nombre) {
-    if (!confirm(`¿Seguro que querés quitar "${nombre}" del Stock Mayorista?`)) return;
-    try {
-        const res = await fetch(`/api/mayorista/productos/${id}`, { method: 'DELETE' });
-        const data = await res.json();
-        if (data.success) {
-            showToast('Producto eliminado del Stock Mayorista.', 'info');
-            await cargarProductosMayorista();
-            await cargarMetricasMayorista();
-        } else {
-            showToast('Error: ' + (data.error || 'No se pudo eliminar'), 'error');
-        }
-    } catch (err) {
-        showToast('Error de red al eliminar producto.', 'error');
-    }
-}
-
-// Autocompletado de productos:
-// - En VENTA ('venta'): utiliza exclusivamente el Stock Mayorista (`productosMayoristaMemoria`)
-// - En COMPRA ('compra'): permite elegir todos los productos de Incanto (`catalogoOrigenIncantoMemoria`) o escribir uno nuevo
-function filtrarProductosMayorista(tipo, texto) {
-    const query = (texto || '').toLowerCase().trim();
-    const contenedorId = tipo === 'venta' ? 'sugerenciasMayVenta' : 'sugerenciasMayCompra';
-    const container = document.getElementById(contenedorId);
-    if (!container) return;
-
-    const hiddenId = tipo === 'venta' ? document.getElementById('mayVentaProductoId') : document.getElementById('mayCompraProductoId');
-    if (hiddenId) hiddenId.value = '';
-
-    if (tipo === 'venta') {
-        // Para Venta: filtrar del Stock Mayorista
-        const lista = query
-            ? productosMayoristaMemoria.filter(p =>
-                (p.nombre || '').toLowerCase().includes(query) ||
-                (p.codigo_sku || '').toLowerCase().includes(query)
-            )
-            : productosMayoristaMemoria.slice(0, 30);
-
-        if (lista.length === 0) {
-            container.innerHTML = `
-                <div class="p-3 text-xs text-slate-400 italic text-center">
-                    No hay productos coincidentes en el <b>Stock Mayorista</b>.<br>
-                    Cargalos primero en "Compra Mayorista".
-                </div>
-            `;
-            container.classList.remove('hidden');
-            return;
-        }
-
-        container.innerHTML = lista.slice(0, 30).map(p => `
-            <div onclick="seleccionarProductoMayorista('venta', ${p.id}, '${escapeHtml(p.nombre)}', ${p.precio || 0}, ${p.stock || 0})" class="p-2.5 hover:bg-slate-800 cursor-pointer border-b border-slate-800 last:border-b-0 flex justify-between items-center gap-2 text-xs">
-                <div class="flex items-center gap-2 min-w-0">
-                    <img src="${p.imagen_url || '/img/no-image.svg'}" onerror="this.onerror=null;this.src='/img/no-image.svg';" class="w-8 h-8 rounded object-contain bg-slate-950 border border-slate-800 shrink-0">
-                    <div class="min-w-0">
-                        <strong class="text-white block truncate">${escapeHtml(p.nombre)}</strong>
-                        <span class="text-[10px] text-slate-400">Stock Mayorista: <span class="${(p.stock || 0) > 0 ? 'text-emerald-400' : 'text-rose-400'} font-bold">${p.stock || 0} un.</span></span>
-                    </div>
-                </div>
-                <div class="text-right shrink-0">
-                    <span class="text-xs font-bold text-rose-400">$${(parseFloat(p.precio) || 0).toLocaleString('es-AR', { minimumFractionDigits: 2 })}</span>
-                </div>
-            </div>
-        `).join('');
-        container.classList.remove('hidden');
-    } else {
-        // Para Compra: buscar en el catálogo completo de Incanto (y Stock Mayorista)
-        if (!query && catalogoOrigenIncantoMemoria.length === 0) {
-            container.classList.add('hidden');
-            return;
-        }
-
-        const fuente = catalogoOrigenIncantoMemoria.length > 0 ? catalogoOrigenIncantoMemoria : productosMayoristaMemoria;
-        const coincidencias = query
-            ? fuente.filter(p =>
-                (p.nombre || '').toLowerCase().includes(query) ||
-                (p.codigo_sku || '').toLowerCase().includes(query)
-            ).slice(0, 35)
-            : fuente.slice(0, 25);
-
-        if (coincidencias.length === 0) {
-            container.innerHTML = `
-                <div class="p-2.5 text-xs text-emerald-300 italic">
-                    ✨ Producto nuevo: se agregará al Stock Mayorista al registrar la compra.
-                </div>
-            `;
-            container.classList.remove('hidden');
-            return;
-        }
-
-        container.innerHTML = coincidencias.map(p => {
-            const idMay = p.mayorista_id || p.id || '';
-            const precioRef = parseFloat(p.precio_referencia !== undefined ? p.precio_referencia : p.precio) || 0;
-            const stockMay = parseInt(p.stock_mayorista !== undefined ? p.stock_mayorista : p.stock) || 0;
-            return `
-                <div onclick="seleccionarProductoMayorista('compra', '${idMay}', '${escapeHtml(p.nombre)}', ${precioRef}, ${stockMay})" class="p-2.5 hover:bg-slate-800 cursor-pointer border-b border-slate-800 last:border-b-0 flex justify-between items-center gap-2 text-xs">
-                    <div class="flex items-center gap-2 min-w-0">
-                        <img src="${p.imagen_url || '/img/no-image.svg'}" onerror="this.onerror=null;this.src='/img/no-image.svg';" class="w-8 h-8 rounded object-contain bg-slate-950 border border-slate-800 shrink-0">
-                        <div class="min-w-0">
-                            <strong class="text-white block truncate">${escapeHtml(p.nombre)}</strong>
-                            <span class="text-[10px] text-slate-400">En Stock Mayorista: <span class="text-pink-400 font-bold">${stockMay} un.</span></span>
-                        </div>
-                    </div>
-                    <div class="text-right shrink-0">
-                        <span class="text-[10px] text-slate-400 block">Precio Ref.</span>
-                        <span class="text-xs font-bold text-emerald-400">$${precioRef.toLocaleString('es-AR', { minimumFractionDigits: 2 })}</span>
-                    </div>
-                </div>
-            `;
-        }).join('');
-        container.classList.remove('hidden');
-    }
-}
-
-function seleccionarProductoMayorista(tipo, id, nombre, precio, stock) {
-    const pref = tipo === 'venta' ? 'mayVenta' : 'mayCompra';
-    const inputNombre = document.getElementById(`${pref}Producto`);
-    const inputId = document.getElementById(`${pref}ProductoId`);
-    const inputCant = document.getElementById(`${pref}Cantidad`);
-    const inputUnitario = document.getElementById(`${pref}PrecioUnitario`);
-    const inputImporte = document.getElementById(`${pref}Importe`);
-    const contenedorId = tipo === 'venta' ? 'sugerenciasMayVenta' : 'sugerenciasMayCompra';
-
-    if (inputNombre) inputNombre.value = nombre;
-    if (inputId) inputId.value = id || '';
-
-    const cant = Math.max(1, parseInt(inputCant?.value) || 1);
-    const unit = parseFloat(precio) || 0;
-
-    if (inputUnitario && unit > 0) {
-        inputUnitario.value = unit.toFixed(2);
-    }
-    if (inputImporte && unit > 0) {
-        inputImporte.value = (unit * cant).toFixed(2);
-    }
-
-    document.getElementById(contenedorId)?.classList.add('hidden');
-}
-
-// Cerrar desplegables de sugerencias y búsqueda al hacer clic fuera
-document.addEventListener('click', (e) => {
-    const prodRes = document.getElementById('prodResults');
-    const prodInp = document.getElementById('prodSearch');
-    if (prodRes && !prodRes.contains(e.target) && e.target !== prodInp) {
-        prodRes.classList.add('hidden');
-    }
-    const sugVenta = document.getElementById('sugerenciasMayVenta');
-    const inpVenta = document.getElementById('mayVentaProducto');
-    if (sugVenta && !sugVenta.contains(e.target) && e.target !== inpVenta) {
-        sugVenta.classList.add('hidden');
-    }
-    const sugCompra = document.getElementById('sugerenciasMayCompra');
-    const inpCompra = document.getElementById('mayCompraProducto');
-    if (sugCompra && !sugCompra.contains(e.target) && e.target !== inpCompra) {
-        sugCompra.classList.add('hidden');
-    }
-});
-
-// Recalcular automáticamente Importe Total = Cantidad * Importe por Unidad
-function recalcularSubtotalItemMayorista(tipo) {
-    const pref = tipo === 'venta' ? 'mayVenta' : 'mayCompra';
-    const cant = Math.max(1, parseInt(document.getElementById(`${pref}Cantidad`)?.value) || 1);
-    const unit = parseFloat(document.getElementById(`${pref}PrecioUnitario`)?.value);
-    const inputTotal = document.getElementById(`${pref}Importe`);
-
-    if (!isNaN(unit) && unit >= 0 && inputTotal) {
-        inputTotal.value = (cant * unit).toFixed(2);
-    }
-}
-
-// Si el usuario escribe directamente el Importe Total, calcular el Importe por Unidad
-function recalcularUnitarioDesdeTotalMayorista(tipo) {
-    const pref = tipo === 'venta' ? 'mayVenta' : 'mayCompra';
-    const cant = Math.max(1, parseInt(document.getElementById(`${pref}Cantidad`)?.value) || 1);
-    const total = parseFloat(document.getElementById(`${pref}Importe`)?.value);
-    const inputUnit = document.getElementById(`${pref}PrecioUnitario`);
-
-    if (!isNaN(total) && total >= 0 && inputUnit) {
-        inputUnit.value = (total / cant).toFixed(2);
-    }
-}
-
-// Agregar un producto a la lista de la Venta o Compra actual
-function agregarItemCarritoMayorista(tipo) {
-    const pref = tipo === 'venta' ? 'mayVenta' : 'mayCompra';
-    const inputNombre = document.getElementById(`${pref}Producto`);
-    const inputId = document.getElementById(`${pref}ProductoId`);
-    const inputCant = document.getElementById(`${pref}Cantidad`);
-    const inputUnit = document.getElementById(`${pref}PrecioUnitario`);
-    const inputTotal = document.getElementById(`${pref}Importe`);
-
-    const nombre = (inputNombre?.value || '').trim();
-    const prodId = inputId?.value || null;
-    const cantidad = Math.max(1, parseInt(inputCant?.value) || 1);
-    let precioUnitario = parseFloat(inputUnit?.value) || 0;
-    let subtotal = parseFloat(inputTotal?.value) || 0;
-
-    if (!nombre) {
-        showToast('Seleccioná o escribí un producto primero.', 'warning');
-        inputNombre?.focus();
-        return false;
-    }
-
-    if (precioUnitario > 0 && subtotal <= 0) {
-        subtotal = cantidad * precioUnitario;
-    } else if (subtotal > 0 && precioUnitario <= 0) {
-        precioUnitario = subtotal / cantidad;
-    }
-
-    if (subtotal <= 0) {
-        showToast('Ingresá el Importe por Unidad o el Importe Total.', 'warning');
-        inputUnit?.focus();
-        return false;
-    }
-
-    // Si es Venta, verificar que el producto exista en Stock Mayorista
-    let idFinal = prodId;
-    if (tipo === 'venta' && !idFinal) {
-        const matchStock = productosMayoristaMemoria.find(p => (p.nombre || '').toLowerCase().trim() === nombre.toLowerCase());
-        if (matchStock) {
-            idFinal = matchStock.id;
-        } else {
-            showToast('Elegí un producto disponible en el Stock Mayorista.', 'warning');
-            return false;
-        }
-    }
-
-    const listaTarget = tipo === 'venta' ? carritoVentaMayorista : carritoCompraMayorista;
-
-    // Si ya estaba el mismo producto en la lista, sumar cantidad y subtotal
-    const idxExist = listaTarget.findIndex(it =>
-        (idFinal && String(it.producto_id) === String(idFinal)) ||
-        it.producto_nombre.toLowerCase() === nombre.toLowerCase()
-    );
-
-    if (idxExist >= 0) {
-        listaTarget[idxExist].cantidad += cantidad;
-        listaTarget[idxExist].subtotal += subtotal;
-        listaTarget[idxExist].precio_unitario = listaTarget[idxExist].subtotal / listaTarget[idxExist].cantidad;
-    } else {
-        listaTarget.push({
-            producto_id: idFinal,
-            producto_nombre: nombre,
-            cantidad,
-            precio_unitario: precioUnitario,
-            subtotal
-        });
-    }
-
-    // Limpiar inputs de ítem para poder agregar otro producto
-    if (inputNombre) inputNombre.value = '';
-    if (inputId) inputId.value = '';
-    if (inputCant) inputCant.value = 1;
-    if (inputUnit) inputUnit.value = '';
-    if (inputTotal) inputTotal.value = '';
-
-    renderizarCarritoMayorista(tipo);
-    inputNombre?.focus();
-    return true;
-}
-
-function quitarItemCarritoMayorista(tipo, idx) {
-    if (tipo === 'venta') {
-        carritoVentaMayorista.splice(idx, 1);
-    } else {
-        carritoCompraMayorista.splice(idx, 1);
-    }
-    renderizarCarritoMayorista(tipo);
-}
-
-function actualizarCantidadItemCarritoMayorista(tipo, idx, nuevaCant) {
-    const lista = tipo === 'venta' ? carritoVentaMayorista : carritoCompraMayorista;
-    if (!lista[idx]) return;
-    const cant = Math.max(1, parseInt(nuevaCant) || 1);
-    lista[idx].cantidad = cant;
-    lista[idx].subtotal = cant * (parseFloat(lista[idx].precio_unitario) || 0);
-    renderizarCarritoMayorista(tipo);
-}
-
-function actualizarUnitarioItemCarritoMayorista(tipo, idx, nuevoUnit) {
-    const lista = tipo === 'venta' ? carritoVentaMayorista : carritoCompraMayorista;
-    if (!lista[idx]) return;
-    const unit = Math.max(0, parseFloat(nuevoUnit) || 0);
-    lista[idx].precio_unitario = unit;
-    lista[idx].subtotal = (parseInt(lista[idx].cantidad) || 1) * unit;
-    renderizarCarritoMayorista(tipo);
-}
-
-function renderizarCarritoMayorista(tipo) {
-    const esVenta = tipo === 'venta';
-    const lista = esVenta ? carritoVentaMayorista : carritoCompraMayorista;
-    const contenedor = document.getElementById(esVenta ? 'contenedorItemsVentaMayorista' : 'contenedorItemsCompraMayorista');
-    const listaDom = document.getElementById(esVenta ? 'listaCarritoVentaMayorista' : 'listaCarritoCompraMayorista');
-    const resumenDom = document.getElementById(esVenta ? 'resumenTotalVentaMayorista' : 'resumenTotalCompraMayorista');
-
-    if (!contenedor || !listaDom) return;
-
-    if (lista.length === 0) {
-        contenedor.classList.add('hidden');
-        listaDom.innerHTML = '';
-        if (resumenDom) resumenDom.textContent = 'Total: $0.00';
-        return;
-    }
-
-    contenedor.classList.remove('hidden');
-    const totalGral = lista.reduce((acc, it) => acc + (parseFloat(it.subtotal) || 0), 0);
-    if (resumenDom) {
-        resumenDom.textContent = `Total (${lista.length} prod.): $${totalGral.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    }
-
-    listaDom.innerHTML = lista.map((it, idx) => `
-        <div class="bg-slate-950/90 border border-slate-800 px-2.5 py-2 rounded-lg flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs">
-            <div class="min-w-0 flex-1">
-                <strong class="text-white block truncate">${escapeHtml(it.producto_nombre)}</strong>
-                <span class="text-[10px] text-slate-400">
-                    ${it.cantidad} un. × $${(parseFloat(it.precio_unitario) || 0).toLocaleString('es-AR', { minimumFractionDigits: 2 })} c/u
-                </span>
-            </div>
-            <div class="flex items-center gap-2 shrink-0">
-                <input type="number" min="1" value="${it.cantidad}" onchange="actualizarCantidadItemCarritoMayorista('${tipo}', ${idx}, this.value)" class="w-14 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-center text-xs text-white" title="Cantidad">
-                <input type="number" step="0.01" value="${(parseFloat(it.precio_unitario) || 0).toFixed(2)}" onchange="actualizarUnitarioItemCarritoMayorista('${tipo}', ${idx}, this.value)" class="w-24 bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-right text-xs text-white" title="Importe por unidad">
-                <span class="font-bold ${esVenta ? 'text-rose-400' : 'text-emerald-400'} min-w-[80px] text-right">
-                    $${(parseFloat(it.subtotal) || 0).toLocaleString('es-AR', { minimumFractionDigits: 2 })}
-                </span>
-                <button type="button" onclick="quitarItemCarritoMayorista('${tipo}', ${idx})" class="text-slate-400 hover:text-rose-400 font-bold px-1.5" title="Quitar producto">✕</button>
-            </div>
-        </div>
-    `).join('');
-}
-
-// Registrar o Editar Venta Mayorista
-async function guardarVentaMayorista(e) {
-    e.preventDefault();
-    const cliente = document.getElementById('mayVentaCliente').value.trim();
-    const editId = document.getElementById('mayVentaEditOrdenId')?.value || '';
-
-    // Si el usuario dejó un producto cargado en los inputs sin apretar "+", lo sumamos automáticamente
-    const prodInputPendiente = (document.getElementById('mayVentaProducto')?.value || '').trim();
-    const importePendiente = parseFloat(document.getElementById('mayVentaImporte')?.value) || 0;
-    const unitPendiente = parseFloat(document.getElementById('mayVentaPrecioUnitario')?.value) || 0;
-    if (prodInputPendiente && (importePendiente > 0 || unitPendiente > 0)) {
-        const ok = agregarItemCarritoMayorista('venta');
-        if (!ok) return;
-    }
-
-    if (!cliente) {
-        showToast('Ingresá el nombre del cliente.', 'warning');
-        return;
-    }
-
-    if (carritoVentaMayorista.length === 0) {
-        showToast('Agregá al menos un producto del Stock Mayorista a la venta.', 'warning');
-        return;
-    }
-
-    const btn = document.getElementById('btnGuardarVentaMay');
-    if (btn) btn.disabled = true;
-
-    try {
-        const url = editId ? `/api/mayorista/transacciones/${editId}` : '/api/mayorista/ventas';
-        const method = editId ? 'PUT' : 'POST';
-        const payload = editId
-            ? { persona: cliente, items: carritoVentaMayorista, vendedor: USUARIO_ACTUAL }
-            : { cliente, items: carritoVentaMayorista, vendedor: USUARIO_ACTUAL };
-
-        const res = await fetch(url, {
-            method,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-
-        const data = await res.json();
-        if (data.success) {
-            showToast(editId ? '¡Venta Mayorista actualizada con éxito!' : `¡Venta Mayorista ${data.numero} registrada!`, 'success');
-            cancelarEdicionMayorista('venta');
-            await Promise.all([
-                cargarMetricasMayorista(),
-                cargarProductosMayorista(),
-                cargarCatalogoOrigenMayorista(),
-                cargarTransaccionesMayorista()
-            ]);
-        } else {
-            showToast('Error: ' + (data.error || 'No se pudo guardar la venta'), 'error');
-        }
-    } catch (err) {
-        showToast('Error de red al guardar la venta.', 'error');
-    } finally {
-        if (btn) btn.disabled = false;
-    }
-}
-
-// Registrar o Editar Compra Mayorista
-async function guardarCompraMayorista(e) {
-    e.preventDefault();
-    const proveedor = document.getElementById('mayCompraProveedor').value.trim();
-    const editId = document.getElementById('mayCompraEditOrdenId')?.value || '';
-
-    // Si el usuario dejó un producto en los inputs sin apretar "+", agregarlo automáticamente
-    const prodInputPendiente = (document.getElementById('mayCompraProducto')?.value || '').trim();
-    const importePendiente = parseFloat(document.getElementById('mayCompraImporte')?.value) || 0;
-    const unitPendiente = parseFloat(document.getElementById('mayCompraPrecioUnitario')?.value) || 0;
-    if (prodInputPendiente && (importePendiente > 0 || unitPendiente > 0)) {
-        const ok = agregarItemCarritoMayorista('compra');
-        if (!ok) return;
-    }
-
-    if (!proveedor) {
-        showToast('Ingresá el nombre del proveedor.', 'warning');
-        return;
-    }
-
-    if (carritoCompraMayorista.length === 0) {
-        showToast('Agregá al menos un producto a la compra.', 'warning');
-        return;
-    }
-
-    const btn = document.getElementById('btnGuardarCompraMay');
-    if (btn) btn.disabled = true;
-
-    try {
-        const url = editId ? `/api/mayorista/transacciones/${editId}` : '/api/mayorista/compras';
-        const method = editId ? 'PUT' : 'POST';
-        const payload = editId
-            ? { persona: proveedor, items: carritoCompraMayorista, vendedor: USUARIO_ACTUAL }
-            : { proveedor, items: carritoCompraMayorista, vendedor: USUARIO_ACTUAL };
-
-        const res = await fetch(url, {
-            method,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-
-        const data = await res.json();
-        if (data.success) {
-            showToast(editId ? '¡Compra Mayorista actualizada con éxito!' : `¡Compra Mayorista ${data.numero} registrada!`, 'success');
-            cancelarEdicionMayorista('compra');
-            await Promise.all([
-                cargarMetricasMayorista(),
-                cargarProductosMayorista(),
-                cargarCatalogoOrigenMayorista(),
-                cargarTransaccionesMayorista()
-            ]);
-        } else {
-            showToast('Error: ' + (data.error || 'No se pudo guardar la compra'), 'error');
-        }
-    } catch (err) {
-        showToast('Error de red al guardar la compra.', 'error');
-    } finally {
-        if (btn) btn.disabled = false;
-    }
-}
-
-// Cargar una Venta o Compra existente en su formulario para editarla
-function editarTransaccionMayorista(id) {
-    const trans = transaccionesMayoristaMemoria.find(t => String(t.id) === String(id));
-    if (!trans) return;
-
-    const esVenta = trans.tipo === 'venta';
-    const itemsCopia = (trans.items && trans.items.length > 0)
-        ? trans.items.map(it => ({
-            producto_id: it.producto_id || null,
-            producto_nombre: it.producto_nombre,
-            cantidad: parseInt(it.cantidad) || 1,
-            precio_unitario: parseFloat(it.precio_unitario) || 0,
-            subtotal: parseFloat(it.subtotal) || ((parseInt(it.cantidad) || 1) * (parseFloat(it.precio_unitario) || 0))
-        }))
-        : [{
-            producto_id: null,
-            producto_nombre: trans.producto || 'Producto',
-            cantidad: parseInt(trans.cantidad) || 1,
-            precio_unitario: parseFloat(trans.precio_unitario) || 0,
-            subtotal: parseFloat(trans.total) || 0
-        }];
-
-    if (esVenta) {
-        document.getElementById('mayVentaEditOrdenId').value = trans.id;
-        document.getElementById('mayVentaCliente').value = trans.persona || '';
-        carritoVentaMayorista = itemsCopia;
-        renderizarCarritoMayorista('venta');
-
-        const titulo = document.getElementById('tituloFormVentaMayorista');
-        if (titulo) titulo.innerHTML = `✏️ Editando Venta <span class="text-amber-400">${trans.numero}</span>`;
-        const txtBtn = document.getElementById('textoBtnGuardarVentaMay');
-        if (txtBtn) txtBtn.textContent = 'Guardar Cambios de Venta';
-        document.getElementById('btnCancelarEdicionVentaMay')?.classList.remove('hidden');
-        document.getElementById('cardFormVentaMayorista')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } else {
-        document.getElementById('mayCompraEditOrdenId').value = trans.id;
-        document.getElementById('mayCompraProveedor').value = trans.persona || '';
-        carritoCompraMayorista = itemsCopia;
-        renderizarCarritoMayorista('compra');
-
-        const titulo = document.getElementById('tituloFormCompraMayorista');
-        if (titulo) titulo.innerHTML = `✏️ Editando Compra <span class="text-amber-400">${trans.numero}</span>`;
-        const txtBtn = document.getElementById('textoBtnGuardarCompraMay');
-        if (txtBtn) txtBtn.textContent = 'Guardar Cambios de Compra';
-        document.getElementById('btnCancelarEdicionCompraMay')?.classList.remove('hidden');
-        document.getElementById('cardFormCompraMayorista')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-
-    showToast(`Editando ${esVenta ? 'venta' : 'compra'} ${trans.numero}`, 'info');
-}
-
-function cancelarEdicionMayorista(tipo) {
-    if (tipo === 'venta') {
-        document.getElementById('formVentaMayorista')?.reset();
-        document.getElementById('mayVentaEditOrdenId').value = '';
-        document.getElementById('mayVentaProductoId').value = '';
-        document.getElementById('mayVentaCantidad').value = 1;
-        carritoVentaMayorista = [];
-        renderizarCarritoMayorista('venta');
-
-        const titulo = document.getElementById('tituloFormVentaMayorista');
-        if (titulo) titulo.textContent = 'Cargar Venta Mayorista';
-        const txtBtn = document.getElementById('textoBtnGuardarVentaMay');
-        if (txtBtn) txtBtn.textContent = 'Registrar Venta';
-        document.getElementById('btnCancelarEdicionVentaMay')?.classList.add('hidden');
-    } else {
-        document.getElementById('formCompraMayorista')?.reset();
-        document.getElementById('mayCompraEditOrdenId').value = '';
-        document.getElementById('mayCompraProductoId').value = '';
-        document.getElementById('mayCompraCantidad').value = 1;
-        carritoCompraMayorista = [];
-        renderizarCarritoMayorista('compra');
-
-        const titulo = document.getElementById('tituloFormCompraMayorista');
-        if (titulo) titulo.textContent = 'Cargar Compra Mayorista';
-        const txtBtn = document.getElementById('textoBtnGuardarCompraMay');
-        if (txtBtn) txtBtn.textContent = 'Registrar Compra';
-        document.getElementById('btnCancelarEdicionCompraMay')?.classList.add('hidden');
-    }
-}
-
-async function eliminarTransaccionMayorista(id) {
-    const trans = transaccionesMayoristaMemoria.find(t => String(t.id) === String(id));
-    const etiqueta = trans ? `${trans.tipo === 'venta' ? 'la venta' : 'la compra'} ${trans.numero} (${trans.persona})` : 'esta operación';
-    if (!confirm(`¿Estás seguro de que querés eliminar ${etiqueta}? El Stock Mayorista se ajustará automáticamente.`)) {
-        return;
-    }
-
-    try {
-        const res = await fetch(`/api/mayorista/transacciones/${id}`, { method: 'DELETE' });
-        const data = await res.json();
-        if (data.success) {
-            showToast(data.mensaje || 'Operación eliminada correctamente.', 'info');
-            await Promise.all([
-                cargarMetricasMayorista(),
-                cargarProductosMayorista(),
-                cargarCatalogoOrigenMayorista(),
-                cargarTransaccionesMayorista()
-            ]);
-        } else {
-            showToast('Error: ' + (data.error || 'No se pudo eliminar'), 'error');
-        }
-    } catch (err) {
-        showToast('Error de red al eliminar la operación.', 'error');
-    }
-}
-
-// Cargar y mostrar historial de Ventas y Compras con botones de Editar y Eliminar
-async function cargarTransaccionesMayorista() {
-    const listVentas = document.getElementById('listaVentasMayorista');
-    const listCompras = document.getElementById('listaComprasMayorista');
-
-    try {
-        const res = await fetch('/api/mayorista/transacciones?limite=50');
-        const data = await res.json();
-        transaccionesMayoristaMemoria = Array.isArray(data) ? data : [];
-
-        const ventas = transaccionesMayoristaMemoria.filter(t => t.tipo === 'venta');
-        const compras = transaccionesMayoristaMemoria.filter(t => t.tipo === 'compra');
-
-        if (listVentas) {
-            if (ventas.length === 0) {
-                listVentas.innerHTML = '<p class="text-xs text-slate-400 italic text-center p-3">No hay ventas registradas aún.</p>';
-            } else {
-                listVentas.innerHTML = ventas.map(v => {
-                    const detalleItemsHtml = (Array.isArray(v.items) && v.items.length > 0)
-                        ? v.items.map(it => `<span class="inline-block bg-slate-950 border border-slate-800 px-2 py-0.5 rounded text-[10px] text-slate-300 mr-1 mb-1">📦 ${escapeHtml(it.producto_nombre)} × <b>${it.cantidad}</b> ($${(parseFloat(it.precio_unitario) || 0).toLocaleString('es-AR')})</span>`).join('')
-                        : `<span>📦 ${escapeHtml(v.producto)} • <strong>${v.cantidad} un.</strong></span>`;
-
-                    return `
-                        <div class="bg-slate-900/80 border border-slate-700/70 p-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:border-rose-500/40 transition">
-                            <div class="space-y-1 min-w-0 flex-1">
-                                <div class="flex items-center gap-2 flex-wrap">
-                                    <span class="font-bold text-white">${escapeHtml(v.persona || 'Cliente')}</span>
-                                    <span class="text-[10px] bg-rose-500/20 text-rose-300 px-1.5 py-0.5 rounded font-mono">${v.numero}</span>
-                                    <span class="text-[10px] text-slate-400">📅 ${formatearFechaVista(v.fecha)}</span>
-                                </div>
-                                <div class="text-[11px] text-slate-400 flex flex-wrap pt-0.5">
-                                    ${detalleItemsHtml}
-                                </div>
-                            </div>
-                            <div class="flex items-center justify-between sm:justify-end gap-3 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-800 shrink-0">
-                                <div class="text-left sm:text-right">
-                                    <div class="text-xs sm:text-sm font-black text-rose-400">+$${(parseFloat(v.total) || 0).toLocaleString('es-AR', { minimumFractionDigits: 2 })}</div>
-                                    <span class="text-[9px] text-slate-500">${v.vendedor || 'sistema'}</span>
-                                </div>
-                                <div class="flex items-center gap-1.5">
-                                    <button type="button" onclick="editarTransaccionMayorista(${v.id})" class="bg-slate-800 hover:bg-amber-600 hover:text-slate-950 text-slate-300 border border-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition" title="Editar venta">
-                                        ✏️
-                                    </button>
-                                    <button type="button" onclick="eliminarTransaccionMayorista(${v.id})" class="bg-slate-800 hover:bg-rose-900 text-slate-300 hover:text-rose-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition" title="Eliminar venta">
-                                        🗑️
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    `;
-                }).join('');
-            }
-        }
-
-        if (listCompras) {
-            if (compras.length === 0) {
-                listCompras.innerHTML = '<p class="text-xs text-slate-400 italic text-center p-3">No hay compras registradas aún.</p>';
-            } else {
-                listCompras.innerHTML = compras.map(c => {
-                    const detalleItemsHtml = (Array.isArray(c.items) && c.items.length > 0)
-                        ? c.items.map(it => `<span class="inline-block bg-slate-950 border border-slate-800 px-2 py-0.5 rounded text-[10px] text-slate-300 mr-1 mb-1">📥 ${escapeHtml(it.producto_nombre)} × <b>${it.cantidad}</b> ($${(parseFloat(it.precio_unitario) || 0).toLocaleString('es-AR')})</span>`).join('')
-                        : `<span>📥 ${escapeHtml(c.producto)} • <strong>${c.cantidad} un.</strong></span>`;
-
-                    return `
-                        <div class="bg-slate-900/80 border border-slate-700/70 p-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:border-emerald-500/40 transition">
-                            <div class="space-y-1 min-w-0 flex-1">
-                                <div class="flex items-center gap-2 flex-wrap">
-                                    <span class="font-bold text-white">${escapeHtml(c.persona || 'Proveedor')}</span>
-                                    <span class="text-[10px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded font-mono">${c.numero}</span>
-                                    <span class="text-[10px] text-slate-400">📅 ${formatearFechaVista(c.fecha)}</span>
-                                </div>
-                                <div class="text-[11px] text-slate-400 flex flex-wrap pt-0.5">
-                                    ${detalleItemsHtml}
-                                </div>
-                            </div>
-                            <div class="flex items-center justify-between sm:justify-end gap-3 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-800 shrink-0">
-                                <div class="text-left sm:text-right">
-                                    <div class="text-xs sm:text-sm font-black text-emerald-400">-$${(parseFloat(c.total) || 0).toLocaleString('es-AR', { minimumFractionDigits: 2 })}</div>
-                                    <span class="text-[9px] text-slate-500">${c.vendedor || 'sistema'}</span>
-                                </div>
-                                <div class="flex items-center gap-1.5">
-                                    <button type="button" onclick="editarTransaccionMayorista(${c.id})" class="bg-slate-800 hover:bg-amber-600 hover:text-slate-950 text-slate-300 border border-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition" title="Editar compra">
-                                        ✏️
-                                    </button>
-                                    <button type="button" onclick="eliminarTransaccionMayorista(${c.id})" class="bg-slate-800 hover:bg-rose-900 text-slate-300 hover:text-rose-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition" title="Eliminar compra">
-                                        🗑️
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    `;
-                }).join('');
-            }
-        }
-    } catch (err) {
-        console.error('Error al cargar transacciones:', err);
-    }
-}
-
-// ==========================================
-// MODAL REPORTE PDF INCANTO MAYORISTA
-// ==========================================
-function abrirModalReporteMayorista() {
-    const modal = document.getElementById('modalExportarMayorista');
-    if (!modal) return;
-    
-    // Inicializar fechas por defecto (este mes en GMT-3)
-    const hoyStr = getFechaLocalHoy();
-    const primerDiaMes = getPrimerDiaMesLocal();
-    const inputInicio = document.getElementById('exportMayFechaInicio');
-    const inputFin = document.getElementById('exportMayFechaFin');
-    if (inputInicio && !inputInicio.value) inputInicio.value = primerDiaMes;
-    if (inputFin && !inputFin.value) inputFin.value = hoyStr;
-
-    modal.classList.remove('hidden');
-}
-
-function cerrarModalReporteMayorista() {
-    const modal = document.getElementById('modalExportarMayorista');
-    if (modal) modal.classList.add('hidden');
-}
-
-function setPresetExportMayorista(tipo) {
-    const hoyStr = getFechaLocalHoy();
-    const inputInicio = document.getElementById('exportMayFechaInicio');
-    const inputFin = document.getElementById('exportMayFechaFin');
-    if (!inputInicio || !inputFin) return;
-
-    if (tipo === 'hoy') {
-        inputInicio.value = hoyStr;
-        inputFin.value = hoyStr;
-    } else if (tipo === 'mes') {
-        const primerDiaMes = getPrimerDiaMesLocal();
-        inputInicio.value = primerDiaMes;
-        inputFin.value = hoyStr;
-    } else if (tipo === 'todo') {
-        inputInicio.value = '';
-        inputFin.value = '';
-    }
-}
-
-function descargarInformePDFMayorista(autoPdf = true) {
-    const desde = document.getElementById('exportMayFechaInicio')?.value || '';
-    const hasta = document.getElementById('exportMayFechaFin')?.value || '';
-
-    showToast('Generando informe profesional en PDF de Incanto Mayorista...', 'info');
-    const url = `/reporte-mayorista?desde=${encodeURIComponent(desde)}&hasta=${encodeURIComponent(hasta)}&usuario=${encodeURIComponent(USUARIO_ACTUAL)}${autoPdf ? '&autoPdf=1' : ''}`;
-    window.open(url, '_blank');
-    cerrarModalReporteMayorista();
-}
-
-function abrirReporteMayoristaEnPantalla() {
-    descargarInformePDFMayorista(false);
 }
