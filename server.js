@@ -3,6 +3,7 @@ process.env.TZ = 'America/Argentina/Buenos_Aires';
 const express = require('express');
 const { createClient } = require('@supabase/supabase-js');
 const path = require('path');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 
@@ -16,47 +17,115 @@ function getFechaLocalHoy() {
     }).format(new Date());
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_cambiar_en_produccion';
+// Si falta JWT_SECRET se deriva de la clave de Supabase: nunca usar un valor fijo escrito en el
+// código, porque cualquiera que lo lea podría fabricar una sesión de administrador.
+const JWT_SECRET = process.env.JWT_SECRET || (process.env.SUPABASE_KEY
+    ? crypto.createHash('sha256').update('registrador-jwt:' + process.env.SUPABASE_KEY.trim()).digest('hex')
+    : null);
+if (!JWT_SECRET) throw new Error('Falta configurar JWT_SECRET.');
 const JWT_EXPIRES_IN = '8h'; // La sesión dura 8 horas
+const USUARIO_ADMIN = 'npanadisi';
+const OPCIONES_COOKIE = { httpOnly: true, sameSite: 'Lax', secure: !!process.env.VERCEL };
 
-// ── Middleware de autenticación JWT ──────────────────────────────────────────
-// Lee el token desde la cookie 'token' o del header Authorization: Bearer <tok>
-// Si el token es válido, expone req.usuarioJWT = { username, marca, esAdmin }
-function autenticar(req, res, next) {
-    let token = null;
+// ── Sesión y permisos ────────────────────────────────────────────────────────
+// Cambia cuando cambia la contraseña: así las sesiones abiertas con la anterior dejan de servir.
+function versionClave(usuario) {
+    return crypto.createHash('sha256').update(usuario.password || '').digest('hex').slice(0, 16);
+}
 
-    // Prioridad 1: cookie HttpOnly (flujo normal de la app)
-    if (req.headers.cookie) {
-        const match = req.headers.cookie.match(/(?:^|;\s*)token=([^;]+)/);
-        if (match) token = match[1];
+function buscarUsuario(usuarios, username) {
+    const buscado = String(username || '').trim().toLowerCase();
+    return usuarios.find(u => (u.username || '').toLowerCase() === buscado);
+}
+
+// Los enlaces que abre el navegador van al login; las llamadas de la app reciben JSON.
+function pedirLogin(req, res) {
+    if (req.method === 'GET' && req.accepts(['json', 'html']) === 'html') {
+        return res.redirect(`/login/${normalizarMarca(req.query.marca)}`);
     }
+    return res.status(401).json({ success: false, error: 'Tu sesión venció o no iniciaste sesión.' });
+}
 
-    // Prioridad 2: header Authorization: Bearer <token> (APIs externas / debug)
-    if (!token && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-        token = req.headers.authorization.slice(7);
-    }
-
-    if (!token) {
-        return res.status(401).json({ error: 'No autenticado. Por favor iniciá sesión.' });
+// Exige una sesión válida de un usuario que siga existiendo. Deja en req.usuario sus datos actuales.
+async function autenticar(req, res, next) {
+    const cookie = (req.headers.cookie || '').match(/(?:^|;\s*)token=([^;]+)/);
+    const bearer = (req.headers.authorization || '').match(/^Bearer (.+)$/);
+    let sesion;
+    try {
+        sesion = jwt.verify((cookie || bearer || [])[1] || '', JWT_SECRET, { algorithms: ['HS256'] });
+    } catch (err) {
+        return pedirLogin(req, res);
     }
 
     try {
-        req.usuarioJWT = jwt.verify(token, JWT_SECRET);
-        next();
+        const usuario = buscarUsuario(await obtenerUsuarios(), sesion.username);
+        if (!usuario || sesion.clave !== versionClave(usuario)) return pedirLogin(req, res);
+        req.usuario = usuario;
+        req.marcaSesion = normalizarMarca(sesion.marca);
+        req.esAdmin = usuario.username.toLowerCase() === USUARIO_ADMIN;
     } catch (err) {
-        return res.status(403).json({ error: 'Sesión inválida o expirada. Por favor iniciá sesión nuevamente.' });
+        console.error('No se pudo validar la sesión:', err.message);
+        return res.status(503).json({ success: false, error: 'No se pudo validar la sesión. Probá de nuevo.' });
+    }
+    next();
+}
+
+function soloAdmin(req, res, next) {
+    if (!req.esAdmin) return res.status(403).json({ success: false, error: 'Acción reservada al administrador.' });
+    next();
+}
+
+function permisosEnMarca(req, marca) {
+    const config = req.usuario[marca];
+    return config && config.habilitado ? (config.permisos || {}) : null;
+}
+
+// Exige al menos uno de los permisos en la marca del pedido o producto (sin permisos: alcanza con
+// tener la marca habilitada). Deja la marca verificada en req.marca: las rutas deben usar sólo esa.
+function exigir(permisos, marcaDe = req => normalizarMarca((req.body && req.body.marca) || req.query.marca || req.marcaSesion)) {
+    return async (req, res, next) => {
+        try {
+            const marca = await marcaDe(req);
+            if (!marca) return res.status(404).json({ success: false, error: 'No encontrado.' });
+            const propios = permisosEnMarca(req, marca);
+            if (!req.esAdmin && (!propios || (permisos.length > 0 && !permisos.some(p => propios[p])))) {
+                return res.status(403).json({ success: false, error: 'No tenés permiso para esta acción.' });
+            }
+            req.marca = marca;
+            next();
+        } catch (err) {
+            res.status(500).json({ success: false, error: err.message });
+        }
+    };
+}
+
+async function marcaDeProducto(id) {
+    if (!/^\d+$/.test(String(id))) return null;
+    const { data, error } = await supabase.from('productos').select('marca').eq('id', id).maybeSingle();
+    if (error) throw error;
+    return data && ['panatech', 'incanto'].includes(data.marca) ? data.marca : null;
+}
+
+// La tabla de órdenes también guarda registros internos viejos: sólo se aceptan pedidos reales.
+async function marcaDeOrden(id) {
+    if (!/^\d+$/.test(String(id))) return null;
+    const { data, error } = await supabase.from('ordenes').select('numero_orden').eq('id', id).maybeSingle();
+    if (error) throw error;
+    const partes = data && /^#(PAN|INC)-\d+$/.exec(data.numero_orden || '');
+    return partes ? (partes[1] === 'INC' ? 'incanto' : 'panatech') : null;
+}
+
+// Evita que un pedido de una marca mueva stock de la otra.
+async function verificarProductosDeMarca(productos, marca) {
+    const ids = [...new Set((Array.isArray(productos) ? productos : []).map(p => p.id))];
+    if (ids.length === 0) return;
+    const { data, error } = await supabase.from('productos').select('id, marca').in('id', ids);
+    if (error) throw error;
+    if (data.length !== ids.length || data.some(p => p.marca !== marca)) {
+        throw new Error('El pedido tiene productos que no son de esta marca.');
     }
 }
 
-// Variante de autenticar que además verifica que sea admin
-function autenticarAdmin(req, res, next) {
-    autenticar(req, res, () => {
-        if (!req.usuarioJWT.esAdmin) {
-            return res.status(403).json({ error: 'Acción reservada al administrador.' });
-        }
-        next();
-    });
-}
 const {
     generarReporteVentasAvanzado,
     exportarCatalogoStockExcel,
@@ -73,6 +142,10 @@ const { traerTodo, normalizarMarca, prefijoOrden, soloPedidosDeMarca, leerConfig
 const { enviarStockPendiente } = require('./tiendanubeStock');
 
 const app = express();
+
+// Toda la API exige sesión, incluso las rutas que se agreguen después. Va antes de leer el cuerpo.
+app.use('/api', (req, res, next) => req.path === '/logout' ? next() : autenticar(req, res, next));
+
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -313,16 +386,16 @@ function renderLogin(res, marca, errorMsg = null) {
     `);
 }
 
-app.get('/login/:marca', (req, res) => renderLogin(res, req.params.marca));
+app.get('/login/:marca', (req, res) => renderLogin(res, normalizarMarca(req.params.marca)));
 
 app.post('/login/:marca', async (req, res) => {
-    const marca = req.params.marca.toLowerCase();
+    const marca = normalizarMarca(req.params.marca);
     const { usuario, password } = req.body;
     const userTarget = (usuario || '').trim().toLowerCase();
 
     try {
         const usuarios = await obtenerUsuarios();
-        const usuarioEncontrado = usuarios.find(u => (u.username || '').toLowerCase() === userTarget);
+        const usuarioEncontrado = buscarUsuario(usuarios, userTarget);
 
         let passwordValido = false;
         if (usuarioEncontrado && usuarioEncontrado.password) {
@@ -332,7 +405,7 @@ app.post('/login/:marca', async (req, res) => {
                 passwordValido = (usuarioEncontrado.password === password);
                 if (passwordValido) {
                     usuarioEncontrado.password = bcrypt.hashSync(password, 10);
-                    guardarUsuarios(usuarios).catch(() => {});
+                    await guardarUsuarios(usuarios);
                 }
             }
         }
@@ -341,21 +414,18 @@ app.post('/login/:marca', async (req, res) => {
             const configMarca = usuarioEncontrado[marca];
             if (configMarca && configMarca.habilitado) {
                 // ── Generar JWT con datos del usuario ──────────────────────
-                const esAdmin = userTarget === 'npanadisi';
+                // Los permisos no van en el token: se consultan en cada pedido, así un cambio rige enseguida
                 const payload = {
                     username: usuarioEncontrado.username,
                     marca,
-                    esAdmin,
-                    permisos: configMarca.permisos || {}
+                    clave: versionClave(usuarioEncontrado)
                 };
                 const token = jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
 
                 // Cookie HttpOnly: el JS del frontend NO puede leerla/robarla
                 res.cookie('token', token, {
-                    httpOnly: true,
-                    sameSite: 'Lax',
-                    maxAge: 8 * 60 * 60 * 1000, // 8 horas en ms
-                    // secure: true  ← descomentar cuando el sitio use HTTPS
+                    ...OPCIONES_COOKIE,
+                    maxAge: 8 * 60 * 60 * 1000 // 8 horas en ms
                 });
 
                 // Ya no exponemos el usuario en la URL
@@ -371,21 +441,27 @@ app.post('/login/:marca', async (req, res) => {
     }
 });
 
-// ── Endpoint: datos del usuario actual (leídos desde el JWT de la cookie) ────
-app.get('/api/me', autenticar, (req, res) => {
-    res.json(req.usuarioJWT);
+// ── Endpoint: datos y permisos vigentes del usuario actual ───────────────────
+app.get(['/api/me', '/api/permisos/mis-permisos'], (req, res) => {
+    const permisos = permisosEnMarca(req, req.marcaSesion);
+    res.json({
+        username: req.usuario.username,
+        marca: req.marcaSesion,
+        habilitado: !!permisos,
+        permisos: permisos || {},
+        esAdmin: req.esAdmin
+    });
 });
 
 // ── Endpoint: cerrar sesión ───────────────────────────────────────────────────
 app.post('/api/logout', (req, res) => {
-    res.clearCookie('token', { httpOnly: true, sameSite: 'Lax' });
+    res.clearCookie('token', OPCIONES_COOKIE);
     res.json({ success: true });
 });
 
 // API Métricas de Hoy (Mini-Dashboard)
-app.get('/api/metricas/hoy', async (req, res) => {
-    const { marca } = req.query;
-    const marcaTarget = normalizarMarca(marca);
+app.get('/api/metricas/hoy', exigir([]), async (req, res) => {
+    const marcaTarget = req.marca;
 
     // Fecha actual en hora local GMT-3 (Argentina)
     const hoyStr = getFechaLocalHoy();
@@ -423,9 +499,9 @@ app.get('/api/metricas/hoy', async (req, res) => {
 });
 
 // API Catálogo Completo de Productos (con imágenes, filtros y stock para Panatech e Incanto)
-app.get('/api/productos/catalogo', async (req, res) => {
-    const { q, marca, stock_filter, sort } = req.query;
-    const marcaTarget = normalizarMarca(marca);
+app.get('/api/productos/catalogo', exigir(['stock']), async (req, res) => {
+    const { q, stock_filter, sort } = req.query;
+    const marcaTarget = req.marca;
 
     try {
         let items = [];
@@ -520,8 +596,8 @@ app.get('/api/productos/catalogo', async (req, res) => {
 });
 
 // API Sincronizar catálogo desde la tienda online (Panatech o Incanto)
-app.post('/api/productos/sync-web', async (req, res) => {
-    const marcaTarget = normalizarMarca((req.body && req.body.marca) || req.query.marca);
+app.post('/api/productos/sync-web', exigir(['stock']), async (req, res) => {
+    const marcaTarget = req.marca;
     try {
         const resultado = await sincronizarProductosMarca(supabase, marcaTarget);
         res.json(resultado);
@@ -532,8 +608,8 @@ app.post('/api/productos/sync-web', async (req, res) => {
 });
 
 // Alias retrocompatible para Panatech
-app.post('/api/panatech/sync-web', async (req, res) => {
-    const marcaTarget = normalizarMarca((req.body && req.body.marca) || req.query.marca);
+app.post('/api/panatech/sync-web', exigir(['stock']), async (req, res) => {
+    const marcaTarget = req.marca;
     try {
         const resultado = await sincronizarProductosMarca(supabase, marcaTarget);
         res.json(resultado);
@@ -544,8 +620,8 @@ app.post('/api/panatech/sync-web', async (req, res) => {
 });
 
 // API Info de última sincronización
-app.get('/api/panatech/sync-info', async (req, res) => {
-    const marcaTarget = normalizarMarca(req.query.marca);
+app.get('/api/panatech/sync-info', exigir(['stock']), async (req, res) => {
+    const marcaTarget = req.marca;
     try {
         const metadata = await obtenerMetadataMarca(supabase, marcaTarget);
         res.json({ success: true, info: metadata._info || null });
@@ -555,8 +631,8 @@ app.get('/api/panatech/sync-info', async (req, res) => {
 });
 
 // API Exportar Catálogo de Productos y Stock a Excel
-app.get('/api/productos/exportar-excel', async (req, res) => {
-    const marcaTarget = normalizarMarca(req.query.marca);
+app.get('/api/productos/exportar-excel', exigir(['stock']), async (req, res) => {
+    const marcaTarget = req.marca;
     try {
         const dbProducts = await fetchAllDbProductsByBrand(supabase, marcaTarget);
         dbProducts.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || '', 'es', { sensitivity: 'base' }));
@@ -590,9 +666,9 @@ app.get('/api/productos/exportar-excel', async (req, res) => {
 });
 
 // API Importar Catálogo de Productos y Stock desde Excel
-app.post('/api/productos/importar-excel', async (req, res) => {
-    const { marca, base64 } = req.body;
-    const marcaTarget = normalizarMarca(marca);
+app.post('/api/productos/importar-excel', exigir(['stock']), async (req, res) => {
+    const { base64 } = req.body;
+    const marcaTarget = req.marca;
     if (!base64) {
         return res.status(400).json({ success: false, error: 'No se envió el archivo Excel (base64 requerido).' });
     }
@@ -608,9 +684,9 @@ app.post('/api/productos/importar-excel', async (req, res) => {
 });
 
 // API Buscar Productos (Optimizada con filtro DB y stock)
-app.get('/api/productos/buscar', async (req, res) => {
-    const { q, marca } = req.query;
-    const marcaTarget = normalizarMarca(marca);
+app.get('/api/productos/buscar', exigir(['nueva_orden', 'stock']), async (req, res) => {
+    const { q } = req.query;
+    const marcaTarget = req.marca;
 
     try {
         let query = supabase
@@ -643,7 +719,7 @@ app.get('/api/productos/buscar', async (req, res) => {
 });
 
 // API Modificar Nombre, Precio, Stock, Variante e Imagen
-app.put('/api/productos/:id/stock', async (req, res) => {
+app.put('/api/productos/:id/stock', exigir(['stock'], req => marcaDeProducto(req.params.id)), async (req, res) => {
     const { id } = req.params;
     const { nombre, precio, stock, variante, imagen_url } = req.body;
 
@@ -683,7 +759,7 @@ app.put('/api/productos/:id/stock', async (req, res) => {
 });
 
 // API Unificar dos productos (traslada historial de ventas, opcionalmente stock, y elimina el absorbido)
-app.post('/api/productos/unificar', async (req, res) => {
+app.post('/api/productos/unificar', exigir(['stock'], req => marcaDeProducto(req.body.idConservar)), async (req, res) => {
     const { idConservar, idEliminar, sumarStock } = req.body;
 
     if (!idConservar || !idEliminar) {
@@ -751,7 +827,7 @@ app.post('/api/productos/unificar', async (req, res) => {
 });
 
 // API Eliminar Producto del Catálogo
-app.delete('/api/productos/:id', async (req, res) => {
+app.delete('/api/productos/:id', exigir(['stock'], req => marcaDeProducto(req.params.id)), async (req, res) => {
     const { id } = req.params;
     try {
         // Verificar si está referenciado en órdenes históricas
@@ -790,8 +866,8 @@ app.delete('/api/productos/:id', async (req, res) => {
 });
 
 // API Crear Producto Manual
-app.post('/api/productos/manual', async (req, res) => {
-    const { nombre, variante, precio, stock, marca } = req.body;
+app.post('/api/productos/manual', exigir(['nueva_orden', 'stock']), async (req, res) => {
+    const { nombre, variante, precio, stock } = req.body;
     try {
         const codigo_sku = `MAN-${Date.now().toString().slice(-6)}`;
         const { data, error } = await supabase.from('productos').insert([{
@@ -800,7 +876,7 @@ app.post('/api/productos/manual', async (req, res) => {
             variante: variante || 'Única', 
             precio: parseFloat(precio) || 0, 
             stock: Number.isNaN(parseInt(stock)) ? 10 : Math.max(0, parseInt(stock)),
-            marca: (marca || 'panatech').toLowerCase()
+            marca: req.marca
         }]).select().single();
 
         if (error) return res.status(400).json({ success: false, error: error.message });
@@ -846,9 +922,9 @@ function procesarOrdenParaRespuesta(orden, metadata = null) {
 }
 
 // API Últimas Órdenes (Incluye orden_detalles y productos para acciones rápidas)
-app.get('/api/ordenes/ultimas', async (req, res) => {
-    const { marca, limite } = req.query;
-    const marcaTarget = normalizarMarca(marca);
+app.get('/api/ordenes/ultimas', exigir(['busqueda']), async (req, res) => {
+    const { limite } = req.query;
+    const marcaTarget = req.marca;
     const limitNum = parseInt(limite) || 20;
 
     try {
@@ -887,15 +963,12 @@ function datosOrdenDesdeBody(body) {
     };
 }
 
-function marcaDeNumeroOrden(numero) {
-    return (numero || '').startsWith('#INC') ? 'incanto' : 'panatech';
-}
-
 // API Crear Orden
-app.post('/api/ordenes', async (req, res) => {
-    const marcaTarget = normalizarMarca(req.body.marca);
+app.post('/api/ordenes', exigir(['nueva_orden']), async (req, res) => {
+    const marcaTarget = req.marca;
     try {
         const datos = datosOrdenDesdeBody(req.body);
+        await verificarProductosDeMarca(datos.productos, marcaTarget);
         datos.fecha = datos.fecha || getFechaLocalHoy();
         const { data, error } = await supabase.rpc('guardar_orden', { p_datos: datos, p_prefijo: prefijoOrden(marcaTarget) });
         if (error) throw error;
@@ -909,12 +982,11 @@ app.post('/api/ordenes', async (req, res) => {
 });
 
 // API Buscar Orden
-app.get('/api/ordenes/buscar/:num', async (req, res) => {
-    const { marca } = req.query;
+app.get('/api/ordenes/buscar/:num', exigir(['nueva_orden', 'busqueda']), async (req, res) => {
     const num = req.params.num.trim().toUpperCase();
     const formattedNum = num.startsWith('#') ? num : `#${num}`;
     
-    const marcaTarget = normalizarMarca(marca);
+    const marcaTarget = req.marca;
 
     if (!formattedNum.startsWith(`#${prefijoOrden(marcaTarget)}-`) || formattedNum.startsWith('#INC-MAY-')) {
         return res.status(403).json({ error: `Ese número no corresponde a un pedido de ${marcaTarget === 'incanto' ? 'Incanto' : 'Panatech'}.` });
@@ -932,9 +1004,9 @@ app.get('/api/ordenes/buscar/:num', async (req, res) => {
 });
 
 // API Búsqueda Avanzada de Órdenes (Filtros múltiples: texto, estado, vendedor, fecha, modo)
-app.get('/api/ordenes/avanzada', async (req, res) => {
-    const { marca, q, estado, vendedor, fechaDesde, fechaHasta, modo_entrega, limite } = req.query;
-    const marcaTarget = normalizarMarca(marca);
+app.get('/api/ordenes/avanzada', exigir(['busqueda']), async (req, res) => {
+    const { q, estado, vendedor, fechaDesde, fechaHasta, modo_entrega, limite } = req.query;
+    const marcaTarget = req.marca;
     const limitNum = parseInt(limite) || 50;
 
     try {
@@ -988,7 +1060,7 @@ app.get('/api/ordenes/avanzada', async (req, res) => {
 });
 
 // API Actualización Rápida de Estado (Iniciado -> Abonado -> Preparado -> Finalizado -> Cancelado)
-app.patch('/api/ordenes/:id/estado', async (req, res) => {
+app.patch('/api/ordenes/:id/estado', exigir(['busqueda'], req => marcaDeOrden(req.params.id)), async (req, res) => {
     const { id } = req.params;
     const { estado } = req.body;
 
@@ -996,8 +1068,7 @@ app.patch('/api/ordenes/:id/estado', async (req, res) => {
         const { error } = await supabase.rpc('cambiar_estado_orden', { p_id: id, p_estado: estado });
         if (error) throw error;
 
-        const { data: orden } = await supabase.from('ordenes').select('numero_orden').eq('id', id).single();
-        const stockWeb = orden ? await avisarStockWeb(id, marcaDeNumeroOrden(orden.numero_orden)) : null;
+        const stockWeb = await avisarStockWeb(id, req.marca);
         res.json({ success: true, mensaje: `Estado actualizado a ${estado}`, stockWeb });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
@@ -1005,13 +1076,15 @@ app.patch('/api/ordenes/:id/estado', async (req, res) => {
 });
 
 // API Actualizar Orden Completa
-app.put('/api/ordenes/:id', async (req, res) => {
+app.put('/api/ordenes/:id', exigir(['nueva_orden'], req => marcaDeOrden(req.params.id)), async (req, res) => {
     const { id } = req.params;
     try {
-        const { data, error } = await supabase.rpc('guardar_orden', { p_datos: datosOrdenDesdeBody(req.body), p_id: id });
+        const datos = datosOrdenDesdeBody(req.body);
+        await verificarProductosDeMarca(datos.productos, req.marca);
+        const { error } = await supabase.rpc('guardar_orden', { p_datos: datos, p_id: id });
         if (error) throw error;
 
-        const stockWeb = await avisarStockWeb(id, marcaDeNumeroOrden(data.numero_orden));
+        const stockWeb = await avisarStockWeb(id, req.marca);
         res.json({ success: true, mensaje: 'Orden y productos actualizados correctamente.', stockWeb });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
@@ -1020,21 +1093,8 @@ app.put('/api/ordenes/:id', async (req, res) => {
 
 // ==========================================
 
-// Obtener permisos del usuario logueado para la marca actual
-// Ahora lee los datos desde el JWT, no desde el query param
-app.get('/api/permisos/mis-permisos', autenticar, async (req, res) => {
-    // req.usuarioJWT ya tiene username, marca, permisos, esAdmin
-    res.json({
-        username: req.usuarioJWT.username,
-        marca:    req.usuarioJWT.marca,
-        habilitado: true, // si llegó hasta acá con JWT válido, está habilitado
-        permisos: req.usuarioJWT.permisos || {},
-        esAdmin:  req.usuarioJWT.esAdmin || false
-    });
-});
-
 // Listar todos los usuarios (Solo admin)
-app.get('/api/usuarios', autenticarAdmin, async (req, res) => {
+app.get('/api/usuarios', soloAdmin, async (req, res) => {
     try {
         const usuarios = await obtenerUsuarios();
         // Ocultar contraseñas y hashes de la respuesta de la API
@@ -1052,7 +1112,7 @@ app.get('/api/usuarios', autenticarAdmin, async (req, res) => {
 });
 
 // Guardar / Crear / Modificar usuario (Solo admin)
-app.post('/api/usuarios', autenticarAdmin, async (req, res) => {
+app.post('/api/usuarios', soloAdmin, async (req, res) => {
     const { usuario } = req.body;
 
     if (!usuario || !usuario.username) {
@@ -1122,10 +1182,10 @@ app.post('/api/usuarios', autenticarAdmin, async (req, res) => {
 });
 
 // Eliminar usuario (Solo admin)
-app.delete('/api/usuarios/:username', autenticarAdmin, async (req, res) => {
+app.delete('/api/usuarios/:username', soloAdmin, async (req, res) => {
     const { username } = req.params;
 
-    if ((username || '').toLowerCase().trim() === 'npanadisi') {
+    if ((username || '').toLowerCase().trim() === USUARIO_ADMIN) {
         return res.status(400).json({ error: 'No es posible eliminar al usuario administrador npanadisi.' });
     }
 
@@ -1142,24 +1202,6 @@ app.delete('/api/usuarios/:username', autenticarAdmin, async (req, res) => {
     }
 });
 
-// Función de verificación de permisos de informes dinámica
-async function verificarPermisoInformes(marca, usuario) {
-    const user = (usuario || '').toLowerCase().trim();
-    const brand = (marca || '').toLowerCase().trim();
-    if (user === 'npanadisi') return true;
-
-    try {
-        const usuarios = await obtenerUsuarios();
-        const u = usuarios.find(x => (x.username || '').toLowerCase() === user);
-        if (u && u[brand] && u[brand].habilitado && u[brand].permisos) {
-            return !!u[brand].permisos.informes;
-        }
-    } catch (err) {
-        console.error('Error al verificar permiso:', err);
-    }
-    return false;
-}
-
 // Las fechas de la URL terminan dentro del HTML y del nombre del archivo: sólo se acepta AAAA-MM-DD
 function fechaValida(valor) {
     return /^\d{4}-\d{2}-\d{2}$/.test(valor || '') ? valor : '';
@@ -1175,15 +1217,13 @@ function traerOrdenesPeriodo(marca, desde, hasta) {
 }
 
 // Ruta Presentación Ejecutiva y Generador de PDF
-app.get('/reporte-presentacion', async (req, res) => {
-    const { marca, usuario } = req.query;
+app.get('/reporte-presentacion', autenticar, async (req, res) => {
     const desde = fechaValida(req.query.desde);
     const hasta = fechaValida(req.query.hasta);
-    const marcaTarget = normalizarMarca(marca);
-    const usuarioTarget = (usuario || '').toLowerCase();
+    const marcaTarget = normalizarMarca(req.query.marca || req.marcaSesion);
+    const usuarioTarget = req.usuario.username;
 
-    const tienePermiso = await verificarPermisoInformes(marcaTarget, usuarioTarget);
-    if (!tienePermiso) {
+    if (!req.esAdmin && !permisosEnMarca(req, marcaTarget)?.informes) {
         return res.status(403).send(`
             <!DOCTYPE html>
             <html lang="es">
@@ -1200,7 +1240,7 @@ app.get('/reporte-presentacion', async (req, res) => {
                     <p class="text-xs text-slate-300">
                         No tenés permisos para visualizar los informes de <b class="uppercase">${marcaTarget}</b>.
                     </p>
-                    <a href="/app.html?marca=${marcaTarget}&usuario=${encodeURIComponent(usuarioTarget)}" class="inline-block bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs py-2.5 px-4 rounded-xl transition">
+                    <a href="/app.html?marca=${marcaTarget}" class="inline-block bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs py-2.5 px-4 rounded-xl transition">
                         ← Volver al Registrador
                     </a>
                 </div>
@@ -1221,17 +1261,10 @@ app.get('/reporte-presentacion', async (req, res) => {
 });
 
 // API Exportar EXCEL Avanzado con Dashboard, KPIs, Rankings y Análisis Profundo
-app.get('/api/ordenes/exportar', async (req, res) => {
-    const { marca, usuario } = req.query;
+app.get('/api/ordenes/exportar', exigir(['informes']), async (req, res) => {
     const desde = fechaValida(req.query.desde);
     const hasta = fechaValida(req.query.hasta);
-    const marcaTarget = normalizarMarca(marca);
-    const usuarioTarget = (usuario || '').toLowerCase();
-
-    const tienePermiso = await verificarPermisoInformes(marcaTarget, usuarioTarget);
-    if (!tienePermiso) {
-        return res.status(403).json({ error: 'Acceso restringido: No tenés permisos para exportar informes de esta marca.' });
-    }
+    const marcaTarget = req.marca;
 
     try {
         const ordenes = await traerOrdenesPeriodo(marcaTarget, desde, hasta);

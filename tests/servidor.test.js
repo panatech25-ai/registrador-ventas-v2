@@ -1,12 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const ExcelJS = require('exceljs');
+const bcrypt = require('bcryptjs');
 const { crearBase, servirPostgrest } = require('./baseLocal');
 
 const estado = {};
 const tienda = { stock: { 501: 10, 502: 8 }, llamadas: [], respuesta: null };
 const fetchReal = global.fetch;
-let db, base, servidores;
+let db, base, servidores, cookie;
 
 // Tiendanube simulada. Cualquier otro destino externo hace fallar la prueba.
 global.fetch = async (url, op = {}) => {
@@ -39,7 +40,7 @@ test.before(async () => {
     `);
     await db.query("insert into app_config (clave, valor) values ('metadata_panatech', $1), ('metadata_incanto', $2), ('usuarios', $3)", [
         JSON.stringify({ 1: meta(501), 2: meta(502) }), JSON.stringify({ 3: meta(null) }),
-        JSON.stringify([{ username: 'nuevo', password: '$2b$10$x', incanto: { habilitado: true, permisos: {} } }])]);
+        JSON.stringify([{ username: 'npanadisi', password: bcrypt.hashSync('prueba', 4), panatech: { habilitado: true }, incanto: { habilitado: true } }])]);
     const pg = servirPostgrest(db, estado);
     await new Promise(r => pg.listen(0, '127.0.0.1', r));
     Object.assign(process.env, {
@@ -51,6 +52,8 @@ test.before(async () => {
     await new Promise(r => web.on('listening', r));
     base = `http://127.0.0.1:${web.address().port}`;
     servidores = [pg, web];
+    const r = await fetchReal(`${base}/login/panatech`, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' }, body: '{"usuario":"npanadisi","password":"prueba"}' });
+    cookie = r.headers.get('set-cookie').split(';')[0];
 });
 test.after(async () => {
     servidores.forEach(s => { s.closeAllConnections(); s.close(); });
@@ -58,9 +61,10 @@ test.after(async () => {
 });
 
 const api = async (metodo, ruta, cuerpo) => {
-    const r = await fetchReal(base + ruta, { method: metodo, headers: { 'content-type': 'application/json' }, body: cuerpo && JSON.stringify(cuerpo) });
+    const r = await fetchReal(base + ruta, { method: metodo, headers: { 'content-type': 'application/json', cookie }, body: cuerpo && JSON.stringify(cuerpo) });
     return r.json();
 };
+const pagina = ruta => fetchReal(base + ruta, { headers: { cookie } });
 const stock = async id => (await db.query('select stock from productos where id = $1', [id])).rows[0].stock;
 const pedido = (id, cantidad, extra = {}) => ({ marca: 'panatech', cliente_nombre: 'Ana', total: 1, estado: 'Finalizado', productos: [{ id, cantidad, precio: 1 }], ...extra });
 
@@ -71,12 +75,12 @@ test('métricas, búsqueda e informes de Incanto no incluyen al mayorista', asyn
     assert.deepEqual(lista.map(o => o.numero_orden), ['#INC-1002', '#INC-1001']);
     assert.ok(lista.every(o => o.orden_detalles[0].productos.imagen_url === 'http://foto/null.jpg'));
 
-    const html = await (await fetchReal(`${base}/reporte-presentacion?marca=incanto&usuario=npanadisi&desde="><script>x`)).text();
+    const html = await (await pagina(`/reporte-presentacion?marca=incanto&desde="><script>x`)).text();
     assert.ok(!html.includes('<img src=x>') && !html.includes('"><script>x'));
     assert.ok(html.includes('$100,00') && !html.includes('$800,00') && !html.includes('$5.100,00'));
 
     const libro = new ExcelJS.Workbook();
-    await libro.xlsx.load(await (await fetchReal(`${base}/api/ordenes/exportar?marca=incanto&usuario=npanadisi`)).arrayBuffer());
+    await libro.xlsx.load(await (await pagina(`/api/ordenes/exportar?marca=incanto`)).arrayBuffer());
     assert.equal(libro.worksheets[0].getCell('B6').value, 100);
     assert.equal(libro.worksheets[1].getCell('L4').value.result, 100);
 });
@@ -141,7 +145,7 @@ test('una falla de lectura no pisa usuarios ni fotos', async () => {
 
 test('exporta e importa más de 1000 productos sin duplicar', async () => {
     await db.exec("insert into productos (nombre, variante, stock, precio, marca, codigo_sku) select 'Item ' || g, 'Única', 1, 1, 'incanto', 'X' || g from generate_series(1, 1200) g");
-    const archivo = Buffer.from(await (await fetchReal(`${base}/api/productos/exportar-excel?marca=incanto`)).arrayBuffer());
+    const archivo = Buffer.from(await (await pagina(`/api/productos/exportar-excel?marca=incanto`)).arrayBuffer());
     // Importar sólo las últimas 5 filas alcanza para comprobar que reconoce productos pasados los 1000
     const libro = new ExcelJS.Workbook();
     await libro.xlsx.load(archivo);
@@ -165,6 +169,6 @@ test('unificar y crear producto manual', async () => {
 
 test('ya no existen rutas del módulo mayorista', async () => {
     for (const ruta of ['/api/mayorista/productos', '/reporte-mayorista', '/api/dolar/mep']) {
-        assert.equal((await fetchReal(base + ruta)).status, 404);
+        assert.equal((await pagina(ruta)).status, 404);
     }
 });

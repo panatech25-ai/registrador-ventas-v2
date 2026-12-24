@@ -37,12 +37,40 @@ function getPrimerDiaMesLocal() {
 }
 
 // ==========================================
+// SESIÓN VENCIDA
+// ==========================================
+// Si el servidor responde 401 no se recarga la página, para no perder el pedido que se está cargando.
+const fetchOriginal = window.fetch.bind(window);
+window.fetch = async (...args) => {
+    const res = await fetchOriginal(...args);
+    if (res.status === 401) mostrarSesionVencida();
+    return res;
+};
+
+function mostrarSesionVencida() {
+    if (document.getElementById('avisoSesionVencida')) return;
+    const aviso = document.createElement('div');
+    aviso.id = 'avisoSesionVencida';
+    aviso.style.zIndex = 100;
+    aviso.className = 'fixed inset-0 bg-black/80 flex items-center justify-center p-4';
+    aviso.innerHTML = `
+        <div class="bg-slate-800 border border-slate-700 p-6 rounded-2xl max-w-sm w-full text-center space-y-4">
+            <h3 class="text-base font-bold text-white">Tu sesión venció</h3>
+            <p class="text-xs text-slate-300">Ingresá de nuevo en la pestaña que se abre, volvé acá y repetí la última acción. No se pierde lo que estabas cargando.</p>
+            <a href="/login/${MARCA_ACTUAL === 'incanto' ? 'incanto' : 'panatech'}" target="_blank" class="block bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs py-3 rounded-xl">Ingresar</a>
+            <button type="button" class="w-full bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-xs py-3 rounded-xl">Ya ingresé, continuar</button>
+        </div>`;
+    aviso.querySelector('button').onclick = () => aviso.remove();
+    document.body.appendChild(aviso);
+}
+
+// ==========================================
 // INICIALIZACIÓN
 // ==========================================
 document.addEventListener('DOMContentLoaded', async () => {
     // Primero verificar sesión JWT — redirigir al login si no hay token válido
     try {
-        const meRes = await fetch('/api/me');
+        const meRes = await fetchOriginal('/api/me');
         if (!meRes.ok) {
             // Sin sesión válida → redirigir al login de la marca
             window.location.href = `/login/${MARCA_ACTUAL}`;
@@ -1221,7 +1249,7 @@ function descargarInformeExcel() {
     const hasta = document.getElementById('exportFechaFin').value;
     
     showToast('Generando informe completo en Excel...', 'info');
-    window.location.href = `/api/ordenes/exportar?desde=${encodeURIComponent(desde)}&hasta=${encodeURIComponent(hasta)}&marca=${MARCA_ACTUAL}&usuario=${encodeURIComponent(USUARIO_ACTUAL)}`;
+    window.location.href = `/api/ordenes/exportar?desde=${encodeURIComponent(desde)}&hasta=${encodeURIComponent(hasta)}&marca=${MARCA_ACTUAL}`;
     cerrarModalExportar();
 }
 
@@ -1234,7 +1262,7 @@ function descargarInformePDF() {
     const hasta = document.getElementById('exportFechaFin').value;
 
     showToast('Generando informe PDF...', 'info');
-    const url = `/reporte-presentacion?desde=${encodeURIComponent(desde)}&hasta=${encodeURIComponent(hasta)}&marca=${MARCA_ACTUAL}&usuario=${encodeURIComponent(USUARIO_ACTUAL)}&autoPdf=1`;
+    const url = `/reporte-presentacion?desde=${encodeURIComponent(desde)}&hasta=${encodeURIComponent(hasta)}&marca=${MARCA_ACTUAL}&autoPdf=1`;
     window.open(url, '_blank');
     cerrarModalExportar();
 }
@@ -1248,7 +1276,7 @@ function abrirPresentacionEnPantalla() {
     const hasta = document.getElementById('exportFechaFin').value;
 
     showToast('Abriendo informe de gestión...', 'info');
-    const url = `/reporte-presentacion?desde=${encodeURIComponent(desde)}&hasta=${encodeURIComponent(hasta)}&marca=${MARCA_ACTUAL}&usuario=${encodeURIComponent(USUARIO_ACTUAL)}`;
+    const url = `/reporte-presentacion?desde=${encodeURIComponent(desde)}&hasta=${encodeURIComponent(hasta)}&marca=${MARCA_ACTUAL}`;
     window.open(url, '_blank');
     cerrarModalExportar();
 }

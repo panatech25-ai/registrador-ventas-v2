@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pwa-registrador-v23';
+const CACHE_NAME = 'pwa-registrador-v24';
 
 self.addEventListener('install', (event) => {
     self.skipWaiting();
